@@ -234,7 +234,10 @@ sentence (required reviews, checks or unresolved conversations), with `; N check
 failing|still pending: <names>` appended only when the snapshot has them. The payload keeps
 `reason` and adds a machine-readable `reason_code` (`behind`, `conflicts`, `draft`,
 `checks-pending`, `checks-failing`, `unstable`, `blocked`, `merge-state`); its `ci` object always
-carries `pending_checks` and `failing_checks` name lists (empty when none).
+carries `pending_checks` and `failing_checks` name lists (empty when none) and
+`check_completed_at`, the completion time of each failing check when the rollup sent one
+(empty when none). `keel finish` uses that time to tell a stale evidence run from one that
+completed after the verdicts.
 
 Once the merge lands, `keel merge` runs the [`verify-merge`](#keel-verify-merge-projectyaml---root-dir---pr-n---merge-sha-sha---transport-autographqlrest---json)
 drift check on it and reports the result as `merge_verification` in the payload and a
@@ -422,6 +425,22 @@ The steps run in this order and stop at the first one that does not pass:
    deferred while any check is still pending (`gh run rerun --failed` is refused on a run with
    jobs in flight), within the budget. A failure still showing after the rerun is waited out for
    `--ci-settle` seconds, not read as the rerun failing.
+   **Stale evidence checks** (#1591). `keel evidence (verify)` and `keel evidence (required)`
+   are re-requested once, the same way, when their latest failure completed *before* the
+   newest review-verdict or jury-verdict comment (`created_at`; the marker has to be the
+   comment's header, and an edit does not move `created_at`). That is the push-time run,
+   which finished before the verdicts existed. Finish reads the comment list once. Both
+   checks share the verify job's Actions run, so one `gh run rerun --failed` covers the
+   published check-run even when that check has no Actions link of its own. The re-request
+   happens at most once per finish run; a failure that is still red after it stops the
+   step, and the reason names the run (`https://github.com/<owner>/<repo>/actions/runs/<id>`
+   when the config has `owner` and `repo`). A failure that completed at or after the
+   verdict, a check with no completion time, and a comment list that cannot be read are
+   not stale: they stop finish, and are not turned into a pass. The evidence workflow
+   also listens for `issue_comment`. That event is safe — it runs from the default branch
+   and does not check out the pull request — and finish does not wait on it. A red check
+   ends this step on the poll that sees it, which is before a comment-triggered run has
+   registered, and on some pulls that run never starts.
 3. **`window`**: if the project's merge window is closed, finish says so and stops with status
    `window-closed` (exit 1). There is no bypass: finish has no `--hotfix`.
 4. **`ship`**: `keel ship --live --append-ledger --pr N --issue I`, with `--run-id`,

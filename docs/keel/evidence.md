@@ -405,6 +405,17 @@ let it pass. Subscribing to `pull_request_review` instead reads tidier and fires
 never: across the last twelve merged pull requests here, all 33 verdict markers
 were issue comments and none were reviews.
 
+`keel finish` does not wait for that `issue_comment` run. Its CI step stops on a red
+check at the poll that sees it, and a verdict comment does not always start a new run
+before then — measured on a pull request whose evidence checks had already failed on the
+push, with no later run from the verdict comments. When `keel evidence (verify)` or
+`keel evidence (required)` completed before the newest verdict comment, finish
+re-requests that failed Actions run once itself and waits. A run that completed after
+the verdict is a real failure and is not retried. Listening for `issue_comment` stays
+as it is: the job runs from the default branch, does not check out the pull request
+head, and skips closed pull requests and plain issues, so the trigger is safe and is
+not the bug.
+
 Only a comment on an **open** pull request counts. A closed one cannot merge, so
 the gate has nothing to re-evaluate and — with no verdicts to find — could only
 fail; and since a comment run is attributed to the default branch's head, that
