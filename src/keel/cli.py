@@ -2484,7 +2484,13 @@ def _cmd_ship(args: argparse.Namespace) -> int:
         None
         if capture_clash is not None or args.capture_artifact
         else _write_learning_sink(
-            args, config, capture_changed, existing_ledger_records, outcomes, capture_facts
+            args,
+            config,
+            capture_changed,
+            existing_ledger_records,
+            outcomes,
+            capture_facts,
+            head_sha=resolved_head_sha,
         )
     )
     capture_reason_value = args.capture_reason
@@ -13111,7 +13117,14 @@ def _learning_sections(args, outcomes, body: str) -> tuple[str, str, str, str]:
 
 
 def _write_learning_sink(
-    args, config, changed_files, existing_records, outcomes, facts
+    args,
+    config,
+    changed_files,
+    existing_records,
+    outcomes,
+    facts,
+    *,
+    head_sha: str | None = None,
 ) -> dict | None:
     """Write this run's learning document, or `None` when there is nothing to write.
 
@@ -13218,7 +13231,7 @@ def _write_learning_sink(
         # The **Files** section links each path on GitHub at this head when the
         # sink is outside the checkout (#1166); an in-repo sink links relatively
         # and never reads it.
-        head_sha=args.head_sha,
+        head_sha=args.head_sha if head_sha is None else head_sha,
     )
     # **Absolute, so the recorded path means one thing.** `--root` is whatever the
     # operator typed: `.`, an absolute path, or a relative `repo`. Recording the
