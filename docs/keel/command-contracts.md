@@ -105,7 +105,9 @@ Every command contract includes `operator_consent`:
 
 Dry-run contracts do not require approval, but still expose the live scopes that would need
 approval. Live contracts with missing consent are preflight blockers and must stop before
-files, git state, GitHub state, releases, secrets, or production-adjacent systems are touched.
+files, git state, GitHub state, releases, secrets, or production-adjacent systems are touched;
+when invoked with `--json`, `ship` and standalone commands also include a top-level `error`
+string naming the missing scopes and `--approve-scope` flag.
 In `agent` mode, keel emits `status: agent-delegated`; adapters must rely on the host
 agent permission model for the actual approval prompt while still respecting the emitted
 scope and every non-consent gate.
@@ -1108,9 +1110,13 @@ Adapters should pass the selected issue title, body, and labels into `keel plan`
   close-reason heading (`## Not planned`, `## Status`, `## Decision`) is **not** an
   exclusion. Adapters must not mutate code.
 
-The block records `objective`, `deliverable`, `acceptance_criteria`, `risk_tier_inputs`,
-`required_docs_tests`, `missing_info`, `blockers`, `questions`, and a compact
-`ledger_record`. Work-block commands such as `overnight` should skip non-ready issues and
+The block records `blocking`, `enforcement` (`enforced` when a live command has explicit
+issue context and will refuse on non-ready intake, `non-blocking` otherwise), `objective`,
+`deliverable`, `acceptance_criteria`, `risk_tier_inputs`, `required_docs_tests`,
+`missing_info`, `blockers`, `questions`, and a compact `ledger_record`. When a live `ship` or
+`implement` run refuses on non-ready intake under `--json`, the payload also includes a
+top-level `error` string (`issue intake: <status> — <reason>`). Work-block commands
+such as `overnight` should skip non-ready issues and
 continue with the next ready issue when their queue policy allows it. This mirrors a human
 teammate's readiness discipline: clarify the ticket before starting work, and preserve the
 clarification trail in the run ledger.

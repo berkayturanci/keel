@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -171,6 +172,7 @@ def assess_issue(
     title: str | None = None,
     body: str | None = None,
     labels: tuple[str, ...] = (),
+    enforce: bool = False,
 ) -> dict[str, Any]:
     """Return a deterministic readiness record for an issue-like work item."""
     context = IssueContext(title=title, body=body, labels=tuple(labels))
@@ -220,10 +222,14 @@ def assess_issue(
         missing.append("scope_clarity")
         questions.append("Which exact scope should be implemented now?")
 
+    enforced = bool(enforce and context.provided)
+    blocking = enforced and status != READY
     return {
         "schema_version": "keel.issue-intake.v1",
         "provided": context.provided,
         "status": status,
+        "blocking": blocking,
+        "enforcement": "enforced" if enforced else "non-blocking",
         "can_mutate_code": status == READY,
         "work_block_policy": {
             "skip_when_not_ready": status != READY,
@@ -246,6 +252,14 @@ def assess_issue(
             "question_count": len(_unique(questions)[:3]),
         },
     }
+
+
+def format_status(record: Mapping[str, Any]) -> str:
+    """Human-readable status label, marking non-ready informational results."""
+    status = str(record.get("status", ""))
+    if status != READY and not record.get("blocking"):
+        return f"{status} (informational, non-blocking)"
+    return status
 
 
 def _sections(body: str) -> dict[str, str]:

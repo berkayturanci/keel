@@ -67,6 +67,31 @@ class TestConsentContract(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("github", contract["missing_scope"])
         self.assertIn("Missing approved scope: github", message)
+        self.assertIn("--approve-scope github", message)
+
+    def test_missing_consent_reason_names_scopes_and_flag(self):
+        contract = consent.build_consent_contract(
+            command="ship",
+            side_effects=("capture", "git_branch", "pull_request"),
+            dry_run=False,
+        )
+        self.assertEqual(
+            consent.missing_consent_reason(contract),
+            "operator consent missing: filesystem, git, github "
+            "(pass --approve-scope filesystem,git,github)",
+        )
+        self.assertIsNone(consent.missing_consent_reason({"requires_operator_consent": False}))
+        self.assertEqual(
+            consent.missing_consent_reason(
+                {"requires_operator_consent": True, "missing_scope": []}
+            ),
+            "operator consent missing (pass --approve-scope)",
+        )
+        ok, message = consent.assert_operator_consent(
+            {"requires_operator_consent": True, "missing_scope": []}
+        )
+        self.assertFalse(ok)
+        self.assertIn("Pass --approve-scope.", message)
 
     def test_live_approval_records_scope_without_secret_values(self):
         now = datetime(2026, 6, 7, 12, 0, tzinfo=UTC)

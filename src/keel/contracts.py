@@ -235,6 +235,7 @@ def build_command_contract(
     jury_advisory: bool = False,
     issue_title: str | None = None,
     issue_body: str | None = None,
+    enforce_intake: bool = False,
     #: The retrieved past learnings for this task (#1155), measured by the caller
     #: because reading a directory is I/O. The **plan** contract carries it as well
     #: as ship's: s4 composes the implement brief from what `keel plan` printed,
@@ -422,6 +423,7 @@ def build_command_contract(
             title=issue_title,
             body=issue_body,
             labels=issue_labels,
+            enforce=enforce_intake,
         )
     if command in {"pr-loop", "review-cycle"}:
         contract["feedback_workflow"] = feedback_workflow_as_dict(config, command)

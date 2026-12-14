@@ -17,7 +17,9 @@ Two properties are deliberate:
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+
+from . import consent
 
 SCHEMA_VERSION = "keel.finish.v1"
 
@@ -227,3 +229,58 @@ def merge_argv(
     if run_id:
         argv += ["--run-id", run_id]
     return argv + list(consent)
+
+
+def _nested(mapping: object, *keys: str) -> Mapping[str, object] | None:
+    current: object = mapping
+    for key in keys:
+        if not isinstance(current, Mapping):
+            return None
+        current = current.get(key)
+    return current if isinstance(current, Mapping) else None
+
+
+def _nonempty_str(value: object) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _extract_refusal_detail(result: Mapping[str, object]) -> str | None:
+    """Extract the blocking cause from a refused subcommand result.
+
+    Prefers structured refusal fields in ``output`` over ``stderr``, because a subcommand
+    can emit an advisory warning on ``stderr`` (such as a missing ``model:<base>`` label)
+    before failing later on a blocking gate or consent check.
+    """
+    output = result.get("output")
+    if isinstance(output, Mapping):
+        for key in ("error", "reason"):
+            if text := _nonempty_str(output.get(key)):
+                return text
+        if op_consent := _nested(output, "contract", "operator_consent"):
+            if consent_reason := consent.missing_consent_reason(op_consent):
+                return consent_reason
+        if controls := _nested(output, "result", "run_ledger", "record", "run_controls"):
+            if controls.get("hard_halt"):
+                halt_reason = _nonempty_str((_nested(controls, "reason") or {}).get("reason"))
+                return (
+                    f"run controls halted: {halt_reason}" if halt_reason else "run controls halted"
+                )
+        if merge := _nested(output, "result", "assessment", "merge"):
+            if merge.get("action") == "block":
+                if merge_reason := _nonempty_str(merge.get("reason")):
+                    return merge_reason
+    stderr_lines = [
+        line.strip() for line in str(result.get("stderr", "")).splitlines() if line.strip()
+    ]
+    if stderr_lines:
+        return stderr_lines[-1]
+    return None
+
+
+def step_refusal_reason(command: str, result: Mapping[str, object]) -> str:
+    """Format the refusal reason for a non-zero subcommand step."""
+    base = f"keel {command} refused (exit {result.get('exit_code')})"
+    detail = _extract_refusal_detail(result)
+    return f"{base}: {detail}" if detail else base

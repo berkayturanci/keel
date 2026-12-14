@@ -348,11 +348,12 @@ class FinishCase(unittest.TestCase):
         self.snapshot_patch = mock.patch(
             "keel.cli._merge_snapshot_over_best_transport", side_effect=self._snapshot
         )
+        self.invoke_patch = mock.patch("keel.cli._finish_invoke", side_effect=self._invoke)
         patches = [
             mock.patch("keel.cli._finish_clock", side_effect=lambda: self.now),
             mock.patch("keel.cli._finish_sleep", side_effect=self._sleep),
             self.snapshot_patch,
-            mock.patch("keel.cli._finish_invoke", side_effect=self._invoke),
+            self.invoke_patch,
             mock.patch("keel.cli.github.failed_check_runs", self.runs),
             mock.patch("keel.cli.github.rerun_run", self.rerun),
         ]
@@ -1002,6 +1003,236 @@ class TestFinishAgainstTheRealHandlers(FinishCase):
             self.assertEqual(rc_human, 0)
             self.assertIn("gates-sha: matched", out_human)
 
+    def _real_ship_context(self, *, pr_labels=None, merge_pr_ok=True):
+        subprocess.run(["git", "init", "-q", self.dir], check=True)
+        report = cli.runtime.CapabilityReport(
+            tuple(
+                cli.runtime.Capability(n, True, "ok", "test")
+                for n in ("shell", "git", "worktree", "gh", "gh-auth")
+            )
+        )
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch("keel.cli.runtime.detect", return_value=report))
+        stack.enter_context(mock.patch("keel.cli.github.ci_conclusion", return_value="SUCCESS"))
+        stack.enter_context(mock.patch("keel.cli.github.ci_check_names", return_value=["build"]))
+        stack.enter_context(mock.patch("keel.cli.github.pr_labels", return_value=pr_labels))
+        stack.enter_context(mock.patch("keel.cli.github.pr_files", return_value=[]))
+        stack.enter_context(mock.patch("keel.cli.github.pr_state", return_value="OPEN"))
+        if merge_pr_ok:
+            stack.enter_context(
+                mock.patch(
+                    "keel.cli._verify_merge_evidence",
+                    return_value={
+                        "head_sha": "abc",
+                        "enforced": True,
+                        "verification": {"status": "pass", "missing": []},
+                    },
+                )
+            )
+            stack.enter_context(
+                mock.patch("keel.cli.github.merge_pr", return_value=CommandResult(True, 0, ""))
+            )
+        return stack
+
+    def test_finish_without_approve_scope_names_missing_scopes_and_flag(self):
+        self.invoke_patch.stop()
+        self.snapshots = [_ci("pass")]
+        with self._real_ship_context(merge_pr_ok=False):
+            rc, doc, _ = self.finish()
+            rc_human, out_human, err_human = self.finish(json_out=False)
+
+        self.assertEqual(rc, 1)
+        self.assertEqual((doc["status"], doc["stopped_at"]), ("fail", "ship"))
+        ship_step = next(s for s in doc["steps"] if s["name"] == "ship")
+        for text in (ship_step["reason"], doc["reason"], ship_step["output"].get("error", "")):
+            self.assertIn("filesystem", text)
+            self.assertIn("git", text)
+            self.assertIn("github", text)
+            self.assertIn("--approve-scope", text)
+        intake_block = ship_step["output"]["contract"]["issue_intake"]
+        self.assertIs(intake_block.get("blocking"), False)
+        self.assertEqual(intake_block.get("enforcement"), "non-blocking")
+
+        self.assertEqual(rc_human, 1)
+        self.assertIn("stopped at ship", out_human)
+        reason_line = next(line for line in out_human.splitlines() if "reason :" in line)
+        self.assertIn("filesystem", reason_line)
+        self.assertIn("git", reason_line)
+        self.assertIn("github", reason_line)
+        self.assertIn("--approve-scope", reason_line)
+        self.assertIn("--approve-scope", err_human)
+
+    def test_finish_with_needs_input_intake_and_everything_else_valid_is_not_blocked(self):
+        self.invoke_patch.stop()
+        self.snapshots = [_ci("pass")]
+        with self._real_ship_context():
+            rc, doc, _ = self.finish("--approve-scope", "filesystem,git,github", "--operator", "t")
+            rc_human, out_human, _ = self.finish(
+                "--approve-scope", "filesystem,git,github", "--operator", "t", json_out=False
+            )
+
+        self.assertEqual(rc, 0, doc)
+        ship_step = next(s for s in doc["steps"] if s["name"] == "ship")
+        self.assertEqual(ship_step["status"], "pass")
+        for location in (
+            ship_step["output"]["contract"]["issue_intake"],
+            ship_step["output"]["result"]["issue_intake"],
+        ):
+            self.assertEqual(location["status"], "needs-input")
+            self.assertFalse(location["provided"])
+            self.assertIs(location.get("blocking"), False)
+            self.assertEqual(location.get("enforcement"), "non-blocking")
+
+        self.assertEqual(rc_human, 0, out_human)
+        self.assertIn("intake        : needs-input (informational, non-blocking)", out_human)
+
+    def test_finish_missing_attribution_label_keeps_actionable_reason(self):
+        self.invoke_patch.stop()
+        self.snapshots = [_ci("pass")]
+        with self._real_ship_context(pr_labels=["keel:ship"], merge_pr_ok=False):
+            rc, doc, _ = self.finish("--approve-scope", "filesystem,git,github", "--operator", "t")
+            rc_human, out_human, err_human = self.finish(
+                "--approve-scope", "filesystem,git,github", "--operator", "t", json_out=False
+            )
+
+        expected_report = cli._attribution_report(
+            cli.evidence.early_attribution_check(["keel:ship"], pr=7), pr=7
+        )
+        expected_reason = f"keel ship refused (exit 1): {expected_report}"
+        self.assertEqual(rc, 1)
+        self.assertEqual((doc["status"], doc["stopped_at"]), ("fail", "ship"))
+        self.assertEqual([s["name"] for s in doc["steps"]], ["ci", "window", "ship"])
+        ship_step = next(s for s in doc["steps"] if s["name"] == "ship")
+        self.assertNotIn("result", ship_step["output"])
+        self.assertEqual(ship_step["output"]["error"], expected_report)
+        self.assertEqual(ship_step["reason"], expected_reason)
+        self.assertEqual(doc["reason"], expected_reason)
+        reason_line = next(line for line in out_human.splitlines() if "reason :" in line)
+        self.assertEqual(reason_line.strip(), f"reason : {expected_reason}")
+        self.assertIn(expected_report, err_human)
+        for text in (ship_step["reason"], doc["reason"], reason_line):
+            self.assertIn("PR #7 attribution:", text)
+            self.assertIn("agent:<vendor>", text)
+            self.assertIn("model:<base>", text)
+            self.assertIn("gh pr edit 7", text)
+        self.assertEqual(rc_human, 1)
+
+    def test_finish_failing_gate_reason_beats_advisory_model_label_warning(self):
+        self.invoke_patch.stop()
+        self.config = self._write("")
+        Path(self.config).write_text(
+            "extends: keel\ncore_version: '^0.1'\nbase_branch: main\nrepo: tmp\n"
+            "gates: [build]\nknobs:\n  build_gate_cmd: 'false'\n",
+            encoding="utf-8",
+        )
+        self.snapshots = [_ci("pass")]
+        with self._real_ship_context(pr_labels=["keel:ship", "agent:claude"], merge_pr_ok=False):
+            rc, doc, _ = self.finish("--approve-scope", "filesystem,git,github", "--operator", "t")
+            rc_human, out_human, _ = self.finish(
+                "--approve-scope", "filesystem,git,github", "--operator", "t", json_out=False
+            )
+
+        self.assertEqual(rc, 1)
+        self.assertEqual((doc["status"], doc["stopped_at"]), ("fail", "ship"))
+        ship_step = next(s for s in doc["steps"] if s["name"] == "ship")
+        self.assertIn("blocking findings from gate(s): build", ship_step["reason"])
+        self.assertNotIn("model:<base>", ship_step["reason"])
+        self.assertEqual(rc_human, 1)
+        reason_line = next(line for line in out_human.splitlines() if "reason :" in line)
+        self.assertIn("blocking findings from gate(s): build", reason_line)
+        self.assertNotIn("model:<base>", reason_line)
+
+
+class TestStepRefusalReason(unittest.TestCase):
+    def test_prefers_structured_error_and_reason_over_stderr(self):
+        self.assertEqual(
+            finish.step_refusal_reason(
+                "ship",
+                {"exit_code": 1, "output": {"error": "missing consent"}, "stderr": "warning: x"},
+            ),
+            "keel ship refused (exit 1): missing consent",
+        )
+        self.assertEqual(
+            finish.step_refusal_reason(
+                "merge",
+                {"exit_code": 1, "output": {"reason": "evidence gate failed"}, "stderr": "noise"},
+            ),
+            "keel merge refused (exit 1): evidence gate failed",
+        )
+
+    def test_extracts_missing_consent_from_contract_without_top_level_error(self):
+        output = {
+            "contract": {
+                "operator_consent": {
+                    "requires_operator_consent": True,
+                    "missing_scope": ["filesystem", "git", "github"],
+                }
+            }
+        }
+        self.assertEqual(
+            finish.step_refusal_reason("ship", {"exit_code": 1, "output": output}),
+            "keel ship refused (exit 1): operator consent missing: filesystem, git, github "
+            "(pass --approve-scope filesystem,git,github)",
+        )
+
+    def test_extracts_run_controls_halt_and_merge_block_reasons(self):
+        halt_with_reason = {
+            "result": {
+                "run_ledger": {
+                    "record": {
+                        "run_controls": {
+                            "hard_halt": True,
+                            "reason": {"reason": "work unit budget exceeded"},
+                        }
+                    }
+                }
+            }
+        }
+        self.assertEqual(
+            finish.step_refusal_reason("ship", {"exit_code": 1, "output": halt_with_reason}),
+            "keel ship refused (exit 1): run controls halted: work unit budget exceeded",
+        )
+        halt_no_reason = {
+            "result": {"run_ledger": {"record": {"run_controls": {"hard_halt": True}}}}
+        }
+        self.assertEqual(
+            finish.step_refusal_reason("ship", {"exit_code": 1, "output": halt_no_reason}),
+            "keel ship refused (exit 1): run controls halted",
+        )
+        block_output = {
+            "contract": {"operator_consent": {"requires_operator_consent": False}},
+            "result": {
+                "run_ledger": {"record": {"run_controls": {"hard_halt": False}}},
+                "assessment": {"merge": {"action": "block", "reason": "gate lint failed"}},
+            },
+        }
+        self.assertEqual(
+            finish.step_refusal_reason("ship", {"exit_code": 1, "output": block_output}),
+            "keel ship refused (exit 1): gate lint failed",
+        )
+
+    def test_falls_back_to_stderr_and_bare_refusal_when_output_has_no_cause(self):
+        empty_block = {"result": {"assessment": {"merge": {"action": "block", "reason": "  "}}}}
+        self.assertEqual(
+            finish.step_refusal_reason(
+                "ship", {"exit_code": 1, "output": empty_block, "stderr": "a\nb\n\n"}
+            ),
+            "keel ship refused (exit 1): b",
+        )
+        non_block = {"result": {"assessment": {"merge": {"action": "merge", "reason": "ok"}}}}
+        self.assertEqual(
+            finish.step_refusal_reason("ship", {"exit_code": 1, "output": non_block}),
+            "keel ship refused (exit 1)",
+        )
+        self.assertEqual(
+            finish.step_refusal_reason("ship", {"exit_code": 1, "output": {"contract": "bad"}}),
+            "keel ship refused (exit 1)",
+        )
+        self.assertEqual(
+            finish.step_refusal_reason("ship", {"exit_code": 2, "output": "plain text"}),
+            "keel ship refused (exit 2)",
+        )
+
 
 class TestFinishInvoke(unittest.TestCase):
     def test_a_refused_flag_is_the_steps_exit_code_not_an_escaped_systemexit(self):
@@ -1019,6 +1250,44 @@ class TestFinishInvoke(unittest.TestCase):
         with mock.patch("keel.cli.main", return_value=3) as main:
             self.assertEqual(cli._finish_invoke(["merge", "p"], capture=False), {"exit_code": 3})
         main.assert_called_once_with(["merge", "p"])
+
+    def test_uncaptured_tees_and_captures_non_empty_stderr(self):
+        def fake(argv):
+            print("operator consent required", file=sys.stderr)
+            return 1
+
+        err = io.StringIO()
+        with mock.patch("keel.cli.main", side_effect=fake), contextlib.redirect_stderr(err):
+            got = cli._finish_invoke(["ship", "p"], capture=False)
+        self.assertEqual(got, {"exit_code": 1, "stderr": "operator consent required"})
+        self.assertIn("operator consent required", err.getvalue())
+
+    def test_uncaptured_catches_systemexit_and_writes_back_stderr(self):
+        for raised, expected, msg in (
+            (SystemExit(2), 2, "usage: keel merge: error: bad flag"),
+            (SystemExit("usage"), 1, "usage error"),
+        ):
+
+            def fake(argv, _raised=raised, _msg=msg):
+                print(_msg, file=sys.stderr)
+                raise _raised
+
+            err = io.StringIO()
+            with mock.patch("keel.cli.main", side_effect=fake), contextlib.redirect_stderr(err):
+                got = cli._finish_invoke(["merge", "p"], capture=False)
+            self.assertEqual(got, {"exit_code": expected, "stderr": msg})
+            self.assertIn(msg, err.getvalue())
+
+    def test_uncaptured_writes_back_stderr_on_unexpected_exception(self):
+        def fake(argv):
+            print("partial diagnostic", file=sys.stderr)
+            raise RuntimeError("boom")
+
+        err = io.StringIO()
+        with mock.patch("keel.cli.main", side_effect=fake), contextlib.redirect_stderr(err):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                cli._finish_invoke(["merge", "p"], capture=False)
+        self.assertIn("partial diagnostic", err.getvalue())
 
     def test_captured_json_output_is_embedded_and_json_is_requested(self):
         def fake(argv):
