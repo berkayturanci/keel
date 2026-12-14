@@ -104,8 +104,12 @@ class TestCountReviewVerdicts(unittest.TestCase):
                     "keel.review-verdict.v1\nVerdict: LGTM\n\nsrc/keel/evidence.py: ok.",
                     reviewer="agent-b",
                 ),
-                # idempotent re-post by agent-a collapses to one verdict
-                _trusted_comment("keel.review-verdict.v1\nVerdict: LGTM again", reviewer="agent-a"),
+                # idempotent re-post by agent-a collapses to one verdict. The re-post
+                # stays concrete: only the latest verdict counts (#1590).
+                _trusted_comment(
+                    "keel.review-verdict.v1\nVerdict: LGTM again\n\nsrc/keel/evidence.py: ok.",
+                    reviewer="agent-a",
+                ),
             ],
         )
 
@@ -251,7 +255,10 @@ class TestEvidenceVerify(unittest.TestCase):
                     "keel.review-verdict.v1\nreviewer: alpha\n"
                     "Verdict: LGTM\n\nsrc/keel/evidence.py: ok."
                 ),
-                _comment("keel.review-verdict.v1\nreviewer: alpha\nVerdict: LGTM again"),
+                _comment(
+                    "keel.review-verdict.v1\nreviewer: alpha\nVerdict: LGTM again"
+                    "\n\nsrc/keel/evidence.py: ok."
+                ),
                 _comment(
                     "keel.review-verdict.v1\nreviewer: beta\n"
                     "Verdict: LGTM\n\nsrc/keel/evidence.py: ok."
@@ -3234,6 +3241,136 @@ def _jury(verdict, *, head="abc123", at=None, **extra):
     if at is not None:
         item["created_at"] = at
     return item
+
+
+def _thin(reviewer, head, at):
+    """An approving verdict that names nothing, pinned to ``head``."""
+    return {
+        "body": f"keel.review-verdict.v1\nreviewer: {reviewer}\nhead: {head}\n\nVerdict: LGTM\n",
+        "author_association": "MEMBER",
+        "created_at": at,
+    }
+
+
+class StaleInsubstantialVerdictsDoNotBlock(unittest.TestCase):
+    """#1590: only a reviewer's latest verdict on the current head can block.
+
+    An older insubstantial verdict — replaced by a newer one from the same reviewer,
+    or pinned to an earlier head — is a note. The required count is unchanged.
+    """
+
+    def _verify(self, items, *, reviewers=1, head="abc123", covered=()):
+        return evidence.verify(
+            _review_contract(reviewers=reviewers),
+            pr_comments=items,
+            head_sha=head,
+            covered_heads=covered,
+            phase=evidence.PHASE_PRE_MERGE,
+        )
+
+    @staticmethod
+    def _ids(report, key):
+        return [item["id"] for item in report[key]]
+
+    def test_a_stale_insubstantial_verdict_lets_a_concrete_one_meet_the_count(self):
+        report = self._verify(
+            [
+                _thin("alice", "oldsha", "2026-10-01T10:00:00Z"),
+                _cast("bob", "LGTM", head="abc123", at="2026-10-01T11:00:00Z"),
+            ],
+            covered=("oldsha",),
+        )
+
+        self.assertEqual(report["status"], evidence.STATUS_PASS)
+        self.assertNotIn("review-verdict-insubstantial", self._ids(report, "findings"))
+        self.assertEqual(report["counts"]["review_verdict"], 1)
+        self.assertIn("earlier head", report["notes"][0]["message"])
+        self.assertNotIn("review-verdict-insubstantial", self._ids(report, "findings"))
+
+    def test_the_latest_verdict_on_the_current_head_being_insubstantial_blocks(self):
+        report = self._verify(
+            [
+                _cast("alice", "LGTM", at="2026-10-01T10:00:00Z"),
+                _thin("alice", "abc123", "2026-10-01T11:00:00Z"),
+                _cast("bob", "LGTM", at="2026-10-01T12:00:00Z"),
+            ]
+        )
+
+        self.assertEqual(report["status"], evidence.STATUS_FAIL)
+        self.assertEqual(report["counts"]["review_verdict"], 1)
+        messages = [
+            finding["message"]
+            for finding in report["findings"]
+            if finding["id"] == "review-verdict-insubstantial"
+        ]
+        self.assertEqual(len(messages), 1)
+        self.assertIn("reviewer:alice", messages[0])
+
+    def test_an_only_insubstantial_verdict_on_the_current_head_still_blocks(self):
+        report = self._verify(
+            [
+                _thin("alice", "abc123", "2026-10-01T10:00:00Z"),
+                _cast("bob", "LGTM", at="2026-10-01T11:00:00Z"),
+            ]
+        )
+
+        self.assertEqual(report["status"], evidence.STATUS_FAIL)
+        self.assertIn("review-verdict-insubstantial", self._ids(report, "findings"))
+
+    def test_an_insubstantial_verdict_on_an_older_head_does_not_block(self):
+        report = self._verify(
+            [
+                _thin("alice", "oldsha", "2026-10-01T10:00:00Z"),
+                _cast("bob", "LGTM", at="2026-10-01T11:00:00Z"),
+            ]
+        )
+
+        self.assertEqual(report["status"], evidence.STATUS_PASS)
+        self.assertNotIn("review-verdict-insubstantial", self._ids(report, "findings"))
+        self.assertIn("earlier head", report["notes"][0]["message"])
+
+    def test_a_covered_head_insubstantial_verdict_does_not_fail_the_gate(self):
+        report = self._verify(
+            [_thin("alice", "oldsha", "2026-10-01T10:00:00Z")],
+            covered=("oldsha",),
+        )
+
+        self.assertNotEqual(report["status"], evidence.STATUS_FAIL)
+        self.assertNotIn("review-verdict-insubstantial", self._ids(report, "findings"))
+        self.assertIn("earlier head", report["notes"][0]["message"])
+
+    def test_a_replaced_insubstantial_verdict_is_a_note(self):
+        report = self._verify(
+            [
+                _thin("alice", "abc123", "2026-10-01T10:00:00Z"),
+                _cast("alice", "LGTM", at="2026-10-01T11:00:00Z"),
+            ]
+        )
+
+        self.assertEqual(report["status"], evidence.STATUS_PASS)
+        self.assertNotIn("review-verdict-insubstantial", self._ids(report, "findings"))
+        self.assertIn("replaces it", report["notes"][0]["message"])
+        self.assertEqual(report["counts"]["review_verdict"], 1)
+
+    def test_a_later_verdict_on_an_older_head_replaces_a_thin_current_one(self):
+        report = self._verify(
+            [
+                _thin("alice", "abc123", "2026-10-01T10:00:00Z"),
+                _cast("alice", "LGTM", head="oldsha", at="2026-10-01T11:00:00Z"),
+                _cast("bob", "LGTM", at="2026-10-01T12:00:00Z"),
+            ]
+        )
+
+        self.assertEqual(report["status"], evidence.STATUS_PASS)
+        self.assertNotIn("review-verdict-insubstantial", self._ids(report, "findings"))
+        self.assertTrue(any("replaces it" in note["message"] for note in report["notes"]))
+
+    def test_a_blank_head_still_blocks_on_a_thin_latest_verdict(self):
+        report = self._verify([_thin("alice", "abc123", "2026-10-01T10:00:00Z")], head=None)
+
+        self.assertEqual(report["status"], evidence.STATUS_FAIL)
+        self.assertIn("review-verdict-insubstantial", self._ids(report, "findings"))
+        self.assertEqual(report["notes"], [])
 
 
 class TheGateReadsTheJuryConsensus(unittest.TestCase):
