@@ -442,8 +442,10 @@ closing the issue and capture remain `keel close-reconcile` and `keel capture-la
 `--dry-run` prints the plan (the steps that would run, in order) and does nothing else.
 `--json` prints one `keel.finish.v1` document: `status` (`pass`, `fail`, `timeout`,
 `window-closed` or `dry-run`), `stopped_at`, `reason`, and a `steps` array with each step's
-`status`; the sub-commands' own output is embedded under `output` (a failed step's `reason` ends with the
-last line of its stderr), and the `ci` step always carries
+`status`; the sub-commands' own output is embedded under `output` (a failed step's `reason`
+carries the sub-command's blocking cause — its structured `error` / `reason` / missing
+consent scopes / merge block / run-controls halt, falling back to the last line of its
+stderr), and the `ci` step always carries
 `polls`, `elapsed`, the last `ci` snapshot (`null` before one was read) and the checks it
 `reran`. Exit code 0 means the
 pull request merged (or `--dry-run`); 1 means it stopped.
@@ -2999,10 +3001,13 @@ With `--json` that echo goes to stderr so stdout carries only the contract docum
 
 Adapters should pass the selected issue text with `--issue-title`, `--issue-body`, and
 `--issue-label` before branch/worktree creation. JSON output then includes
-`contract.issue_intake` and `result.issue_intake`. If an explicitly supplied issue is
+`contract.issue_intake` and `result.issue_intake`, each carrying `blocking` (`true` only
+when `--live` with explicit issue context blocks on a non-ready issue) and `enforcement`
+(`enforced` or `non-blocking`). If an explicitly supplied issue is
 `needs-input`, `blocked`, or `out-of-scope`, `keel ship --live` exits non-zero before
 running gates or mutating code, and the intake block contains the questions or skip reason.
-Dry-run output records the same readiness decision without blocking inspection.
+Dry-run runs and runs without explicit issue context record the readiness decision as
+informational (`non-blocking`) without blocking execution.
 
 ```bash
 keel ship .keel/project.yaml --root .
@@ -3026,7 +3031,7 @@ keel ship — keel  (base main)
   ci            : unknown
   github        : gh
   consent       : not-required-dry-run
-  intake        : needs-input
+  intake        : needs-input (informational, non-blocking)
   run ledger    : …/keel/.keel/state/run-ledger.jsonl
   run controls  : pass
   questions     : 3

@@ -773,6 +773,38 @@ class TestIssueIntake(unittest.TestCase):
         self.assertTrue(record["blockers"])
         self.assertTrue(record["work_block_policy"]["skip_when_not_ready"])
 
+    def test_informational_and_enforced_intake_blocking_labels(self):
+        unprovided = intake.assess_issue(enforce=True)
+        self.assertEqual(unprovided["status"], intake.NEEDS_INPUT)
+        self.assertFalse(unprovided["provided"])
+        self.assertIs(unprovided.get("blocking"), False)
+        self.assertEqual(unprovided.get("enforcement"), "non-blocking")
+        self.assertEqual(
+            intake.format_status(unprovided),
+            "needs-input (informational, non-blocking)",
+        )
+
+        dry_needs_input = intake.assess_issue(title="Vague", body="Maybe later.", enforce=False)
+        self.assertIs(dry_needs_input.get("blocking"), False)
+        self.assertEqual(dry_needs_input.get("enforcement"), "non-blocking")
+        self.assertEqual(
+            intake.format_status(dry_needs_input),
+            "needs-input (informational, non-blocking)",
+        )
+
+        enforced_needs_input = intake.assess_issue(title="Vague", body="Maybe later.", enforce=True)
+        self.assertIs(enforced_needs_input.get("blocking"), True)
+        self.assertEqual(enforced_needs_input.get("enforcement"), "enforced")
+        self.assertEqual(intake.format_status(enforced_needs_input), "needs-input")
+
+        enforced_ready = intake.assess_issue(
+            title="Add safe sync", body=self.WELL_FORMED, enforce=True
+        )
+        self.assertEqual(enforced_ready["status"], intake.READY)
+        self.assertIs(enforced_ready.get("blocking"), False)
+        self.assertEqual(enforced_ready.get("enforcement"), "enforced")
+        self.assertEqual(intake.format_status(enforced_ready), "ready")
+
 
 if __name__ == "__main__":
     unittest.main()

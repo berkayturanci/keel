@@ -201,6 +201,7 @@ def cmd_standalone(args: argparse.Namespace) -> int:
         issue_title=getattr(args, "issue_title", None),
         issue_body=getattr(args, "issue_body", None),
         issue_labels=_issue_labels(args),
+        enforce_intake=(command == "implement" and bool(getattr(args, "live", False))),
         role=getattr(args, "role", None),
         delegate=getattr(args, "delegate", None),
         review_delegates=review_delegates,

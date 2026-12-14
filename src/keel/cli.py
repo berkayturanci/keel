@@ -56,6 +56,7 @@ from . import (
     github_transport,
     guard,
     install,
+    intake,
     jury,
     juryavail,
     ledger,
@@ -1962,6 +1963,7 @@ def _cmd_ship(args: argparse.Namespace) -> int:
         issue_title=args.issue_title,
         issue_body=args.issue_body,
         issue_labels=_issue_labels(args),
+        enforce_intake=bool(args.live),
         role=args.role,
         delegate=args.delegate,
         review_delegates=tuple(args.review_delegate),
@@ -1986,20 +1988,29 @@ def _cmd_ship(args: argparse.Namespace) -> int:
     consent_ok, consent_message = consent.assert_operator_consent(contract["operator_consent"])
     if not consent_ok:
         if args.json:
-            print(json.dumps({"contract": contract}, indent=2, sort_keys=True))
+            print(
+                json.dumps(
+                    {
+                        "contract": contract,
+                        "error": consent.missing_consent_reason(contract["operator_consent"]),
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
         else:
             print(consent_message, file=sys.stderr)
         return 1
     intake_record = contract["issue_intake"]
     if args.live and _issue_context_provided(args) and intake_record:
         if not intake_record["can_mutate_code"]:
+            message = f"issue intake: {intake_record['status']} — {intake_record['reason']}"
             if args.json:
-                print(json.dumps({"contract": contract}, indent=2, sort_keys=True))
-            else:
                 print(
-                    f"issue intake: {intake_record['status']} — {intake_record['reason']}",
-                    file=sys.stderr,
+                    json.dumps({"contract": contract, "error": message}, indent=2, sort_keys=True)
                 )
+            else:
+                print(message, file=sys.stderr)
                 for question in intake_record["questions"]:
                     print(f"  question: {question}", file=sys.stderr)
             return 1
@@ -2502,7 +2513,7 @@ def _cmd_ship(args: argparse.Namespace) -> int:
         print(f"  ci MISSING    : {', '.join(a.missing_workflows)} (declared, never ran)")
     print(f"  github        : {transport.name}")
     print(f"  consent       : {contract['operator_consent']['status']}")
-    print(f"  intake        : {intake_record['status']}")
+    print(f"  intake        : {intake.format_status(intake_record)}")
     print(f"  run ledger    : {ledger_result['path']}")
     print(f"  run controls  : {run_control_report['status']}")
     if args.append_ledger:
@@ -2533,8 +2544,15 @@ def _cmd_ship(args: argparse.Namespace) -> int:
     print(f"  decision      : {a.merge.action.upper()} — {a.merge.reason}")
     print("  note: dry assessment; live merge (s10) needs a configured runner (git + gh auth).")
     if run_control_report["hard_halt"]:
+        print(
+            f"run controls halted: {run_control_report['reason']['reason']}",
+            file=sys.stderr,
+        )
         return 1
-    return 0 if a.merge.action != "block" else 1
+    if a.merge.action == "block":
+        print(f"ship blocked: {a.merge.reason}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def _cmd_ledger(args: argparse.Namespace) -> int:
@@ -9471,7 +9489,14 @@ def _finish_invoke(argv: list[str], *, capture: bool) -> dict[str, object]:
     handler, every refusal it already has. Under ``--json`` its output is captured so the
     finish document stays one JSON object; otherwise it prints as it would on its own."""
     if not capture:
-        return {"exit_code": main(argv)}
+        err = stdio.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = main(argv)
+        err_text = err.getvalue()
+        if err_text.strip():
+            sys.stderr.write(err_text)
+            return {"exit_code": code, "stderr": err_text.strip()}
+        return {"exit_code": code}
     out, err = stdio.StringIO(), stdio.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         try:
@@ -9667,11 +9692,7 @@ def _finish_step(
     result = _finish_invoke(argv, capture=args.json)
     passed = result["exit_code"] == 0
     result["status"] = "pass" if passed else "fail"
-    reason = f"keel {argv[0]} refused (exit {result['exit_code']})"
-    lines = str(result.get("stderr", "")).splitlines()
-    if lines:
-        reason += f": {lines[-1]}"
-    result["reason"] = "" if passed else reason
+    result["reason"] = "" if passed else finish.step_refusal_reason(argv[0], result)
     if name == finish.STEP_SHIP and passed:
         try:
             records = ledger.read_records(

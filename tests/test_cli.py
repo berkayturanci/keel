@@ -1920,7 +1920,10 @@ class TestShip(unittest.TestCase):
         intake = data["contract"]["issue_intake"]
         self.assertEqual(intake["status"], "needs-input")
         self.assertFalse(intake["can_mutate_code"])
+        self.assertIs(intake.get("blocking"), True)
+        self.assertEqual(intake.get("enforcement"), "enforced")
         self.assertTrue(intake["questions"])
+        self.assertIn("issue intake: needs-input", data.get("error", ""))
 
     def test_ship_live_human_blocks_non_ready_issue_before_gates(self):
         import tempfile
@@ -1972,6 +1975,14 @@ class TestShip(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("intake        : ready", out)
         self.assertNotIn("questions", out)
+
+    def test_ship_human_informational_needs_input_is_labelled_non_blocking(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as d:
+            rc, out, _ = run(["ship", _write_config("'true'"), "--root", d])
+        self.assertEqual(rc, 0)
+        self.assertIn("intake        : needs-input (informational, non-blocking)", out)
 
     def test_ship_compound_json_dry_run_contract(self):
         import tempfile
@@ -2145,6 +2156,10 @@ class TestShip(unittest.TestCase):
         self.assertNotIn("result", data)
         self.assertEqual(data["contract"]["operator_consent"]["status"], "missing")
         self.assertIn("github", data["contract"]["operator_consent"]["missing_scope"])
+        self.assertIn("filesystem", data.get("error", ""))
+        self.assertIn("git", data.get("error", ""))
+        self.assertIn("github", data.get("error", ""))
+        self.assertIn("--approve-scope", data.get("error", ""))
 
     def test_ship_live_json_runs_after_consent(self):
         import tempfile
@@ -7848,7 +7863,7 @@ class TestStepVerifyAndRunControls(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            rc_halt, out_halt, _ = run(
+            rc_halt, out_halt, err_halt = run(
                 [
                     "ship",
                     _write_config("'true'"),
@@ -7865,6 +7880,7 @@ class TestStepVerifyAndRunControls(unittest.TestCase):
         self.assertIn("must contain a JSON array", err_bad)
         self.assertEqual(rc_halt, 1)
         self.assertIn("run controls  : halt", out_halt)
+        self.assertIn("run controls halted:", err_halt)
 
     def test_step_verify_human_missing_and_unknown_step(self):
         handoff = stepverifier.build_handoff(step_id="s7")

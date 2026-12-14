@@ -1108,9 +1108,11 @@ Adapters should pass the selected issue title, body, and labels into `keel plan`
   close-reason heading (`## Not planned`, `## Status`, `## Decision`) is **not** an
   exclusion. Adapters must not mutate code.
 
-The block records `objective`, `deliverable`, `acceptance_criteria`, `risk_tier_inputs`,
-`required_docs_tests`, `missing_info`, `blockers`, `questions`, and a compact
-`ledger_record`. Work-block commands such as `overnight` should skip non-ready issues and
+The block records `blocking`, `enforcement` (`enforced` when a live command has explicit
+issue context and will refuse on non-ready intake, `non-blocking` otherwise), `objective`,
+`deliverable`, `acceptance_criteria`, `risk_tier_inputs`, `required_docs_tests`,
+`missing_info`, `blockers`, `questions`, and a compact `ledger_record`. Work-block commands
+such as `overnight` should skip non-ready issues and
 continue with the next ready issue when their queue policy allows it. This mirrors a human
 teammate's readiness discipline: clarify the ticket before starting work, and preserve the
 clarification trail in the run ledger.

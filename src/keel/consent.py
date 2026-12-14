@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
@@ -267,12 +267,33 @@ def build_consent_contract(
     }
 
 
+def missing_consent_reason(contract: Mapping[str, Any]) -> str | None:
+    """Return a concise refusal reason naming missing scopes and ``--approve-scope``."""
+    if not contract.get("requires_operator_consent"):
+        return None
+    missing = [str(s).strip() for s in contract.get("missing_scope", ()) if str(s).strip()]
+    if not missing:
+        return "operator consent missing (pass --approve-scope)"
+    scopes_display = ", ".join(missing)
+    scopes_flag = ",".join(missing)
+    return f"operator consent missing: {scopes_display} (pass --approve-scope {scopes_flag})"
+
+
 def assert_operator_consent(contract: dict[str, Any]) -> tuple[bool, str]:
     """Return whether a live run may proceed and the human-readable reason."""
     if contract.get("requires_operator_consent"):
-        missing = ", ".join(contract.get("missing_scope", []))
+        missing_list = [str(s).strip() for s in contract.get("missing_scope", ()) if str(s).strip()]
+        missing = ", ".join(missing_list)
         prompt = contract.get("consent_prompt") or "operator consent is required"
-        return False, f"operator consent required: {prompt} Missing approved scope: {missing}."
+        flag_hint = (
+            f" Pass --approve-scope {','.join(missing_list)}."
+            if missing_list
+            else " Pass --approve-scope."
+        )
+        return (
+            False,
+            f"operator consent required: {prompt} Missing approved scope: {missing}.{flag_hint}",
+        )
     return True, "operator consent satisfied"
 
 
