@@ -581,9 +581,11 @@ the s8 `jury` gate) when **all** of these hold:
 - no review verdict at the head fails to approve, and at least `min_approvals` distinct
   reviewers approve there. These are the same verdicts the `review-verdict-N` items count:
   trusted, pinned to the head (or to a head it covers by capture commits alone), with
-  substance, and judged by each reviewer's latest verdict. A latest verdict on the current
-  head that names nothing concrete does not count and blocks; an older insubstantial verdict
-  is a note and does not (#1590). Approvals are counted as distinct
+  substance, and judged by each reviewer's latest verdict. Substance includes the pull
+  request title, so a verdict that only restates it does not count. A latest verdict on the
+  current head that names nothing concrete does not count and blocks; an older insubstantial
+  verdict, including one on a covered ancestor, is a note and does not. A later verdict on
+  some other commit does not clear the block (#1590). Approvals are counted as distinct
   reviewer identities as `review-verdict` already does (the verdict's `reviewer:` name), not
   distinct GitHub accounts.
 

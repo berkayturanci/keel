@@ -59,14 +59,19 @@ In Keel's evidence gate (`s10 merge`), approvals and review verdicts are strictl
   pinned to an older head is not read: the new head is answered by the reviewer's next verdict.
 * **An insubstantial verdict blocks only when it is that latest verdict and it is pinned to
   the current head (#1590).** Grouped by reviewer and ordered by comment time, the latest
-  approving verdict counts toward `review-verdict-N` only when that verdict itself names
-  something concrete. It raises a blocking `review-verdict-insubstantial` finding only when
-  it is also pinned to the current head — a head the capture exemption merely carries forward
-  is an earlier head, and does not block. An older insubstantial verdict that a newer verdict
-  from the same reviewer replaces, or one pinned to an earlier head, is a **note** on the
-  report (`notes`), not a finding, and never fails the gate. The required count is unchanged:
-  it still takes that many substantial approving verdicts on the current head, and the vendor
-  rules are unchanged. `keel review --live` and `keel ship --pr N` run this same check, so
+  approving verdict that answers for this head counts toward `review-verdict-N` only when
+  that verdict itself has substance. Substance includes the pull request title: a verdict
+  that only restates a title does not count, on the current head or on a covered ancestor.
+  The count, the vendor check, the block and the not-approved findings are one tally, so
+  they cannot disagree. It raises a blocking `review-verdict-insubstantial` finding only
+  when that latest verdict is also pinned to the current head — a head the capture exemption
+  merely carries forward is an earlier head, does not count, and does not block. Replacement
+  is decided among the verdicts that answer for this head. A later verdict pinned to some
+  other commit does not replace a thin verdict on the current head and does not clear the
+  block. An older insubstantial verdict that a newer one answering for this head replaces,
+  or one pinned to an earlier head, is a **note** on the report (`notes`), not a finding,
+  and never fails the gate. The required count is unchanged: it still takes that many
+  substantial approving verdicts on the current head, and the vendor rules are unchanged. `keel review --live` and `keel ship --pr N` run this same check, so
   the operator sees a blocking insubstantial verdict before the CI wait.
 * **A jury verdict counts only when its consensus approves (#1429).** A
   `keel.jury-verdict.v1` comment is the panel's consensus record, and the gate reads its

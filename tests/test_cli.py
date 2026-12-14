@@ -11605,6 +11605,57 @@ class TestInsubstantialEarlyCheckEdges(unittest.TestCase):
         items = cli._review_context_items({}, ["keel.review-verdict.v1\n"])
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["author_association"], "OWNER")
+        self.assertEqual(items[0]["created_at"], cli._PENDING_VERDICT_AT)
+
+    def test_an_edited_comment_keeps_its_created_at(self):
+        from keel.review import PostTarget
+
+        post = PostTarget(
+            artifact="review-verdict",
+            target_kind="pr",
+            target_number=1,
+            run_id="run:rv-a",
+            marker="keel.review-verdict.v1",
+            body="new",
+        )
+        matched = {
+            "body": "keel.review-verdict.v1\n<!-- keel.run-id: run:rv-a -->\n",
+            "created_at": "2026-10-01T10:00:00Z",
+        }
+        self.assertEqual(cli._pending_verdict_created_at("nope", post), cli._PENDING_VERDICT_AT)
+        self.assertEqual(
+            cli._pending_verdict_created_at(["not-a-comment"], post), cli._PENDING_VERDICT_AT
+        )
+        self.assertEqual(cli._pending_verdict_created_at([], post), cli._PENDING_VERDICT_AT)
+        self.assertEqual(
+            cli._pending_verdict_created_at(["not-a-comment", matched], post),
+            "2026-10-01T10:00:00Z",
+        )
+        self.assertEqual(
+            cli._pending_verdict_created_at(
+                [
+                    {**matched, "created_at": ""},
+                ],
+                post,
+            ),
+            cli._PENDING_VERDICT_AT,
+        )
+        self.assertEqual(
+            cli._pending_verdict_created_at(
+                [
+                    {**matched, "created_at": 1},
+                ],
+                post,
+            ),
+            cli._PENDING_VERDICT_AT,
+        )
+        items = cli._review_context_items(
+            {},
+            ["new", "other"],
+            pending_created_at=["2026-10-01T10:00:00Z"],
+        )
+        self.assertEqual(items[0]["created_at"], "2026-10-01T10:00:00Z")
+        self.assertEqual(items[1]["created_at"], cli._PENDING_VERDICT_AT)
 
     def test_review_skips_an_unknown_head_and_a_non_list_context(self):
         config = cli.cfg.load_config(str(PROJECTS / "example-android.yaml"))
@@ -11637,6 +11688,25 @@ class TestInsubstantialEarlyCheckEdges(unittest.TestCase):
                 }
             )
         )
+
+
+class TestPullRequestTitle(unittest.TestCase):
+    """``verdict_reviewers`` on a landing reads the pull request title (#1590)."""
+
+    def _title(self, result):
+        with patch("keel.cli.run_argv", return_value=result):
+            return cli._pull_request_title(10, cwd=".")
+
+    def test_reads_a_string_title(self):
+        result = CommandResult(True, 0, "", stdout='{"title": "Fix src/keel/evidence.py"}')
+        self.assertEqual(self._title(result), "Fix src/keel/evidence.py")
+
+    def test_a_failed_or_unreadable_view_is_blank(self):
+        self.assertEqual(self._title(CommandResult(False, 1, "no")), "")
+        self.assertEqual(self._title(CommandResult(True, 0, "", stdout="not-json")), "")
+        self.assertEqual(self._title(CommandResult(True, 0, "", stdout="[]")), "")
+        self.assertEqual(self._title(CommandResult(True, 0, "", stdout="{}")), "")
+        self.assertEqual(self._title(CommandResult(True, 0, "", stdout='{"title": 1}')), "")
 
 
 class TestShipCiVisibility(unittest.TestCase):

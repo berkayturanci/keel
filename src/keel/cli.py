@@ -4442,21 +4442,55 @@ def _insubstantial_refusal(findings: list[dict[str, Any]], *, posting: bool) -> 
     )
 
 
+#: Sorts after any comment GitHub has already stamped. A brand-new post gets this.
+#: An edit keeps the comment's real ``created_at`` instead (#1590).
+_PENDING_VERDICT_AT = "9999-12-31T23:59:59Z"
+
+
+def _pending_verdict_created_at(comments: object, post: review.PostTarget) -> str:
+    """When the pending verdict will sit once posted.
+
+    A new comment sorts last. An edit of an existing marker/run-id comment keeps
+    that comment's ``created_at`` — ``github.edit_issue_comment`` does not move
+    it, and the gate orders by ``created_at`` — so a newer verdict from the same
+    reviewer stays newer (#1590).
+    """
+    if not isinstance(comments, list):
+        return _PENDING_VERDICT_AT
+    match = _find_comment_match(
+        [comment for comment in comments if isinstance(comment, dict)],
+        marker=post.marker,
+        run_id=post.run_id,
+    )
+    if match is None:
+        return _PENDING_VERDICT_AT
+    stamped = match.get("created_at")
+    if isinstance(stamped, str) and stamped:
+        return stamped
+    return _PENDING_VERDICT_AT
+
+
 def _review_context_items(
-    artifacts_ctx: dict[str, Any], pending_bodies: list[str]
+    artifacts_ctx: dict[str, Any],
+    pending_bodies: list[str],
+    *,
+    pending_created_at: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Comments and reviews already on the PR, then the verdicts this run would post.
 
-    Pending bodies sort after anything already posted (``created_at`` is lexical), so
-    a concrete verdict this run is about to post replaces that reviewer's thin one.
+    A body with no stamp sorts after anything already posted (``created_at`` is
+    lexical), so a concrete verdict this run is about to post replaces that
+    reviewer's thin one. A stamp is the existing comment's ``created_at`` when
+    this run will edit it in place.
     """
+    stamps = pending_created_at or ()
     pending = [
         {
             "body": body,
             "author_association": "OWNER",
-            "created_at": "9999-12-31T23:59:59Z",
+            "created_at": stamps[index] if index < len(stamps) else _PENDING_VERDICT_AT,
         }
-        for body in pending_bodies
+        for index, body in enumerate(pending_bodies)
     ]
     comments = artifacts_ctx.get("pr_comments")
     reviews = artifacts_ctx.get("pr_reviews")
@@ -4471,7 +4505,7 @@ def _review_insubstantial_problem(
     args: argparse.Namespace,
     config: cfg.ProjectConfig,
     artifacts_ctx: dict[str, Any],
-    pending_bodies: list[str],
+    pending_posts: list[review.PostTarget],
 ) -> str | None:
     """The refusal ``keel review --live`` prints for a blocking insubstantial verdict.
 
@@ -4498,7 +4532,13 @@ def _review_insubstantial_problem(
         return None
     covered = artifacts_ctx.get("covered_heads") or ()
     findings = evidence.blocking_insubstantial_verdicts(
-        _review_context_items(artifacts_ctx, pending_bodies),
+        _review_context_items(
+            artifacts_ctx,
+            [post.body for post in pending_posts],
+            pending_created_at=[
+                _pending_verdict_created_at(comments, post) for post in pending_posts
+            ],
+        ),
         head_sha=head_sha,
         covered_heads=covered if isinstance(covered, (list, tuple)) else (),
         enforced=True,
@@ -4786,7 +4826,7 @@ def _cmd_review(args: argparse.Namespace) -> int:
             args,
             config,
             artifacts_ctx,
-            [post.body for post in plan.posts if post.artifact == "review-verdict"],
+            [post for post in plan.posts if post.artifact == "review-verdict"],
         )
         if substance_problem is not None:
             print(substance_problem, file=sys.stderr)
@@ -9241,6 +9281,26 @@ def _swarm_issue_closed(owner_repo: str, number: int, *, cwd: str) -> bool:
     return issue.get("state") == "closed"
 
 
+def _pull_request_title(number: int, *, cwd: str) -> str:
+    """The pull request's title, or ``""`` when the host does not give one.
+
+    :func:`keel.evidence.verdict_reviewers` uses it for the same novelty check the
+    merge gate does. A failed or unreadable reply leaves the title blank rather than
+    holding the closure: the gate already refused a title restatement before landing.
+    """
+    result = run_argv(["gh", "pr", "view", str(number), "--json", "title"], cwd=cwd)
+    if not result.ok:
+        return ""
+    try:
+        payload = json.loads(result.stdout or "{}")
+    except json.JSONDecodeError:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    title = payload.get("title")
+    return title if isinstance(title, str) else ""
+
+
 def _swarm_land_close(
     args: argparse.Namespace, config: cfg.ProjectConfig, swarm_id: str
 ) -> Callable[[swarm.SwarmCluster, int, Any], swarm.ClusterClosure]:
@@ -9318,7 +9378,10 @@ def _swarm_land_close(
                 prior,
                 head_sha=merged.head_sha,
                 reviewers=evidence.verdict_reviewers(
-                    pr_comments, head_sha=merged.head_sha, covered_heads=merged.covered_heads
+                    pr_comments,
+                    head_sha=merged.head_sha,
+                    covered_heads=merged.covered_heads,
+                    pr_title=_pull_request_title(pr, cwd=args.root),
                 ),
                 run_context=ledger.build_run_context(
                     host_agent=_swarm_overrides(args).host_agent,
