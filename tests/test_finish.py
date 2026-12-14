@@ -554,16 +554,67 @@ class TestFinishChain(FinishCase):
         )
         with (
             mock.patch("keel.cli._merge_snapshot_over_best_transport", return_value=fake_snapshot),
-            mock.patch("keel.cli.git.rev_parse", return_value="gitsha123"),
+            mock.patch("keel.github.pr_head_ref_oid", return_value="prsha999") as looked,
+            mock.patch("keel.cli.git.rev_parse", return_value="gitsha123") as rev_parse,
             mock.patch("keel.cli.git.current_branch", return_value="local-branch"),
         ):
             rc, doc, _ = self.finish()
         self.assertEqual(rc, 0, doc)
+        looked.assert_called_once_with(7, repo=None, cwd=self.dir)
+        rev_parse.assert_not_called()
         ship = self.invocations[0][0]
         self.assertIn("--head-sha", ship)
-        self.assertEqual(ship[ship.index("--head-sha") + 1], "gitsha123")
+        self.assertEqual(ship[ship.index("--head-sha") + 1], "prsha999")
         self.assertIn("--branch", ship)
         self.assertEqual(ship[ship.index("--branch") + 1], "local-branch")
+
+    def test_wait_ci_does_not_fall_back_to_local_head_when_pr_is_known_and_head_unreadable(self):
+        self.snapshot_patch.stop()
+        fake_snapshot = (
+            "gh-graphql",
+            {"ci": _ci("pass"), "head_sha": None, "branch": "feat/pr", "merge_state": "CLEAN"},
+        )
+        with (
+            mock.patch("keel.cli._merge_snapshot_over_best_transport", return_value=fake_snapshot),
+            mock.patch("keel.github.pr_head_ref_oid", return_value=None) as looked,
+            mock.patch("keel.cli.git.rev_parse", return_value="gitsha123") as rev_parse,
+        ):
+            rc, doc, _ = self.finish()
+        self.assertEqual(rc, 1, doc)
+        looked.assert_called_once_with(7, repo=None, cwd=self.dir)
+        rev_parse.assert_not_called()
+        ship = self.invocations[0][0]
+        self.assertNotIn("--head-sha", ship)
+
+    def test_wait_ci_falls_back_to_local_head_only_when_pr_is_not_known(self):
+        self.snapshot_patch.stop()
+        config = cli.cfg.load_config(self.config)
+        args = cli.argparse.Namespace(
+            pr=None,
+            root=self.dir,
+            transport="auto",
+            ci_timeout=30,
+            ci_interval=10,
+            ci_settle=0,
+            rerun_flaky=[],
+            json=True,
+            head_sha=None,
+            branch=None,
+        )
+        fake_snapshot = (
+            "gh-graphql",
+            {"ci": _ci("pass"), "head_sha": None, "branch": "feat/local", "merge_state": "CLEAN"},
+        )
+        with (
+            mock.patch("keel.cli._merge_snapshot_over_best_transport", return_value=fake_snapshot),
+            mock.patch("keel.github.pr_head_ref_oid") as looked,
+            mock.patch("keel.cli.git.rev_parse", return_value="gitsha123") as rev_parse,
+        ):
+            res = cli._finish_wait_ci(args, config)
+        self.assertEqual(res["status"], "pass")
+        self.assertEqual(args.head_sha, "gitsha123")
+        looked.assert_not_called()
+        rev_parse.assert_called_once_with("HEAD", cwd=self.dir)
 
     def test_closure_without_reviews_is_refused_before_anything_runs(self):
         rc, _, err = _run(["finish", self.config, "--pr", "7", "--issue", "3", "--closure", "c"])
@@ -869,6 +920,7 @@ class TestFinishAgainstTheRealHandlers(FinishCase):
             mock.patch("keel.cli.github.pr_labels", return_value=None),
             mock.patch("keel.cli.github.pr_files", return_value=[]),
             mock.patch("keel.cli.github.pr_state", return_value="OPEN"),
+            mock.patch("keel.cli.git.rev_parse", return_value="abc"),
         ):
             rc, doc, _ = self.finish("--approve-scope", "filesystem,git,github", "--operator", "t")
         self.assertNotIn("--capture-status is required", shipped["out"] + shipped["err"])
@@ -975,6 +1027,7 @@ class TestFinishAgainstTheRealHandlers(FinishCase):
             mock.patch("keel.cli.github.pr_labels", return_value=None),
             mock.patch("keel.cli.github.pr_files", return_value=[]),
             mock.patch("keel.cli.github.pr_state", return_value="OPEN"),
+            mock.patch("keel.cli.git.rev_parse", return_value="abc"),
             mock.patch(
                 "keel.cli._merge_snapshot_over_best_transport",
                 return_value=(
@@ -1068,7 +1121,10 @@ class TestFinishAgainstTheRealHandlers(FinishCase):
     def test_finish_with_needs_input_intake_and_everything_else_valid_is_not_blocked(self):
         self.invoke_patch.stop()
         self.snapshots = [_ci("pass")]
-        with self._real_ship_context():
+        with (
+            self._real_ship_context(),
+            mock.patch("keel.cli.git.rev_parse", return_value="abc"),
+        ):
             rc, doc, _ = self.finish("--approve-scope", "filesystem,git,github", "--operator", "t")
             rc_human, out_human, _ = self.finish(
                 "--approve-scope", "filesystem,git,github", "--operator", "t", json_out=False
@@ -1129,7 +1185,10 @@ class TestFinishAgainstTheRealHandlers(FinishCase):
             encoding="utf-8",
         )
         self.snapshots = [_ci("pass")]
-        with self._real_ship_context(pr_labels=["keel:ship", "agent:claude"], merge_pr_ok=False):
+        with (
+            self._real_ship_context(pr_labels=["keel:ship", "agent:claude"], merge_pr_ok=False),
+            mock.patch("keel.cli.git.rev_parse", return_value="abc"),
+        ):
             rc, doc, _ = self.finish("--approve-scope", "filesystem,git,github", "--operator", "t")
             rc_human, out_human, _ = self.finish(
                 "--approve-scope", "filesystem,git,github", "--operator", "t", json_out=False

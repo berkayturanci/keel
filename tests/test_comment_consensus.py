@@ -800,6 +800,7 @@ class TheJuryGate(unittest.TestCase):
                     },
                 ),
                 mock.patch("keel.cli._covered_heads", return_value=()),
+                mock.patch("keel.cli.git.rev_parse", return_value=HEAD),
                 mock.patch("keel.cli.git.diff", return_value="diff --git a/src/x.py b/src/x.py\n"),
                 mock.patch("keel.jury.run_gate") as run_gate,
                 mock.patch("sys.stdout", out),

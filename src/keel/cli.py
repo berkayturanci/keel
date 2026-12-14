@@ -263,6 +263,7 @@ def _posted_panel(
     *,
     gating: bool,
     review_contract: dict[str, Any] | None = None,
+    head_sha: str | None = None,
 ) -> tuple[gates.PanelReuse, tuple[bool, list[fnd.Finding]]] | None:
     """The jury verdict already posted for the head being certified, ready to reuse (#1437).
 
@@ -284,7 +285,7 @@ def _posted_panel(
     if not any(spec.kind == "builtin" and spec.id == gates.JURY_ID for spec in specs):
         return None
     pr = args.pr if args.pr is not None else args.ledger_pr
-    head = args.head_sha
+    head = head_sha if head_sha is not None else args.head_sha
     if pr is None or not head or transport.name != "gh" or not transport.supports("comments"):
         return None
     contract = review_contract or {}
@@ -1854,19 +1855,29 @@ def _ship_base_ref(base_branch: str, root: str) -> str:
     return remote_ref if git.resolve_ref(remote_ref, cwd=root) else f"refs/heads/{base_branch}"
 
 
-def _ship_target_head(args: argparse.Namespace, config: cfg.ProjectConfig, transport) -> str | None:
-    """The pull request head commit ``keel ship`` should diff, or ``None`` for ``HEAD`` (#1589).
+def _ship_target_head(
+    args: argparse.Namespace, config: cfg.ProjectConfig, transport
+) -> tuple[str | None, str | None]:
+    """The pull request head commit ``keel ship`` should diff, or a refusal (#1589).
 
-    Prefers ``--head-sha`` when given, otherwise reads the pull request's ``headRefOid``
-    from GitHub when ``--pr`` is set over ``gh``.
+    Returns ``(head_sha, refusal)``:
+    - ``(None, None)`` when no pull request is targeted (diff local ``HEAD``).
+    - ``(sha, None)`` when ``--head-sha`` is given or ``--pr`` resolves via ``gh``.
+    - ``(None, reason)`` when ``--pr`` is given without ``--head-sha`` and the PR head
+      cannot be read (failed/blank ``gh`` lookup or non-``gh`` transport).
     """
     explicit = getattr(args, "head_sha", None)
     if isinstance(explicit, str) and explicit.strip():
-        return explicit.strip()
-    if args.pr is not None and transport.name == "gh":
-        repo = f"{config.owner}/{config.repo}" if config.owner and config.repo else None
-        return github.pr_head_ref_oid(args.pr, repo=repo, cwd=args.root)
-    return None
+        return explicit.strip(), None
+    if args.pr is not None:
+        oid: str | None = None
+        if transport.name == "gh":
+            repo = f"{config.owner}/{config.repo}" if config.owner and config.repo else None
+            oid = github.pr_head_ref_oid(args.pr, repo=repo, cwd=args.root)
+        if oid and oid.strip():
+            return oid.strip(), None
+        return None, f"could not read the PR head for #{args.pr}; pass --head-sha"
+    return None, None
 
 
 def _resolve_ship_diff_refs(
@@ -1877,15 +1888,17 @@ def _resolve_ship_diff_refs(
     When a PR head is targeted (``--head-sha``, or ``headRefOid`` for ``--pr``), ensures
     both the head commit and the base ref exist locally — fetching them from ``origin``
     when missing — so the diff compares ``<base>...<head-sha>`` instead of the local
-    checkout's ``HEAD``. If the head commit still cannot be fetched and the local checkout
-    is at commit ``X``, refuses with a clear message instead of silently diffing ``HEAD``.
+    checkout's ``HEAD``. If the PR head cannot be read or the commit still cannot be
+    fetched, refuses with a clear message instead of silently diffing ``HEAD``.
 
     Post-merge ledger-only recording (``--pull-request`` without ``--pr``) uses the head
     when it is locally available and stays fail-soft otherwise, because the PR branch may
     have been deleted after a squash-merge.
     """
     base_ref = _ship_base_ref(config.base_branch, args.root)
-    target_head = _ship_target_head(args, config, transport)
+    target_head, target_refusal = _ship_target_head(args, config, transport)
+    if target_refusal is not None:
+        return base_ref, "HEAD", target_refusal
     if target_head is None:
         return base_ref, "HEAD", None
 
@@ -1913,7 +1926,12 @@ def _resolve_ship_diff_refs(
             f"checkout is at {checkout_head}, PR head is {target_head}; "
             f"run from a worktree at {target_head}",
         )
-    return base_ref, target_head, None
+    return (
+        base_ref,
+        target_head,
+        f"PR head {target_head} is not present locally and checkout HEAD is unreadable; "
+        f"run from a worktree at {target_head}",
+    )
 
 
 def _ship_rerecord_command(
@@ -1924,6 +1942,7 @@ def _ship_rerecord_command(
     approved_scopes: tuple[str, ...],
     approval_operator: str | None,
     consent_mode: str,
+    head_sha: str | None,
 ) -> str:
     """Build the ``keel ship`` command that records a gates-pass without a capture marker."""
     parts = ["keel", command, shlex.quote(args.path)]
@@ -1936,7 +1955,7 @@ def _ship_rerecord_command(
         ("--pr", args.pr),
         ("--pull-request", args.ledger_pr if args.pr is None else None),
         ("--branch", args.branch),
-        ("--head-sha", args.head_sha),
+        ("--head-sha", head_sha),
         ("--capture-status", CAPTURE_STATUS_NOT_RUN),
         ("--implementer", args.implementer),
         ("--approve-scope", ",".join(approved_scopes) if approved_scopes else None),
@@ -2093,6 +2112,7 @@ def _cmd_ship(args: argparse.Namespace) -> int:
             approved_scopes=approved_scopes,
             approval_operator=approval_operator,
             consent_mode=consent_mode,
+            head_sha=args.head_sha,
         )
         message = (
             "--capture-status is required when --live --append-ledger is used; "
@@ -2172,6 +2192,7 @@ def _cmd_ship(args: argparse.Namespace) -> int:
         else:
             print(head_refusal, file=sys.stderr)
         return 1
+    resolved_head_sha = diff_head if diff_head != "HEAD" else args.head_sha
     changed_read = git.changed_files(base_ref, diff_head, cwd=args.root)
     # None means git could not be read. Classify fail-closed to the strictest tier
     # rather than letting an unreadable diff look like an empty one — an empty list
@@ -2227,6 +2248,7 @@ def _cmd_ship(args: argparse.Namespace) -> int:
         transport,
         gating=review_contract["jury"]["mode"] == "gating",
         review_contract=review_contract,
+        head_sha=resolved_head_sha,
     )
     outcomes, tdd_result = _run_planned_gates(
         specs,
@@ -2387,7 +2409,7 @@ def _cmd_ship(args: argparse.Namespace) -> int:
         ledger.capture_marker_for_head(
             existing_ledger_records,
             pr_number=args.ledger_pr or args.pr,
-            head_sha=args.head_sha,
+            head_sha=resolved_head_sha,
         )
         if args.append_ledger and args.live and capture_status_value is not None
         else None
@@ -2432,7 +2454,7 @@ def _cmd_ship(args: argparse.Namespace) -> int:
         issue_number=args.issue,
         pr_number=args.ledger_pr or args.pr,
         branch=args.branch,
-        head_sha=args.head_sha,
+        head_sha=resolved_head_sha,
         capture_status=capture_status_value,
         capture_not_run=args.capture_status == CAPTURE_STATUS_NOT_RUN,
         capture_reason=capture_reason_value,
@@ -2535,6 +2557,7 @@ def _cmd_ship(args: argparse.Namespace) -> int:
                 approved_scopes=approved_scopes,
                 approval_operator=approval_operator,
                 consent_mode=consent_mode,
+                head_sha=resolved_head_sha,
             )
 
     if args.json:
@@ -9686,7 +9709,12 @@ def _finish_wait_ci(args: argparse.Namespace, config: cfg.ProjectConfig) -> dict
 
         if action == finish.ACTION_PROCEED:
             if not getattr(args, "head_sha", None):
-                args.head_sha = snapshot.get("head_sha") or git.rev_parse("HEAD", cwd=args.root)
+                repo = f"{config.owner}/{config.repo}" if config.owner and config.repo else None
+                args.head_sha = snapshot.get("head_sha") or (
+                    github.pr_head_ref_oid(args.pr, repo=repo, cwd=args.root)
+                    if args.pr is not None
+                    else git.rev_parse("HEAD", cwd=args.root)
+                )
             if not getattr(args, "branch", None):
                 args.branch = snapshot.get("branch") or git.current_branch(cwd=args.root)
             return _finish_ci_result("pass", "CI is green", **ctx)
