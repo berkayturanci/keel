@@ -427,16 +427,25 @@ The steps run in this order and stop at the first one that does not pass:
    `--ci-settle` seconds, not read as the rerun failing.
    **Stale evidence checks** (#1591). `keel evidence (verify)` and `keel evidence (required)`
    are re-requested once, the same way, when their latest failure completed *before* the
-   newest review-verdict or jury-verdict comment (`created_at`; the marker has to be the
-   comment's header, and an edit does not move `created_at`). That is the push-time run,
-   which finished before the verdicts existed. Finish reads the comment list once. Both
-   checks share the verify job's Actions run, so one `gh run rerun --failed` covers the
-   published check-run even when that check has no Actions link of its own. The re-request
-   happens at most once per finish run; a failure that is still red after it stops the
-   step, and the reason names the run (`https://github.com/<owner>/<repo>/actions/runs/<id>`
-   when the config has `owner` and `repo`). A failure that completed at or after the
-   verdict, a check with no completion time, and a comment list that cannot be read are
-   not stale: they stop finish, and are not turned into a pass. The evidence workflow
+   newest trusted review-verdict or jury-verdict comment (`created_at`; the marker has to be the
+   comment's header, `author_association` has to be `OWNER`, `MEMBER`, or `COLLABORATOR` —
+   the same rule as the evidence gate, and a missing association does not count — and an edit
+   does not move `created_at`). An untrusted comment cannot move that clock. That is the
+   push-time run, which finished before the verdicts existed. Finish reads the comment list
+   once. Both checks share the verify job's Actions run, so one `gh run rerun --failed`
+   covers the published check-run even when that check has no Actions link of its own,
+   including when `--rerun-flaky` names other checks in the same request. A request that
+   names only the verify job is not queried twice. The re-request happens at most once per
+   finish run, not once per check name. While the re-requested verify job is still queued or
+   in progress, the published required check keeps waiting even after `--ci-settle`; that
+   wait is still bounded by `--ci-timeout` and the poll cap, and it is never a pass. A
+   failure that is still red after the one re-request stops the step, and the reason names
+   the evidence run (`https://github.com/<owner>/<repo>/actions/runs/<id>` when the config
+   has `owner` and `repo`) only when an evidence check is actually still failing. A red
+   published check that has no Actions link, and whose verify job is not in the request,
+   stops the step rather than passing. A failure that completed at or after the verdict, a
+   check with no completion time, a naive verdict time, and a comment list that cannot be
+   read are not stale: they stop finish, and are not turned into a pass. The evidence workflow
    also listens for `issue_comment`. That event is safe — it runs from the default branch
    and does not check out the pull request — and finish does not wait on it. A red check
    ends this step on the poll that sees it, which is before a comment-triggered run has

@@ -10002,9 +10002,17 @@ def _finish_wait_ci(args: argparse.Namespace, config: cfg.ProjectConfig) -> dict
         unreadable = 0
         last_ci = snapshot["ci"]
         settling = [n for n, at in rerun_at.items() if elapsed - at < args.ci_settle]
+        # The published check stays red until the verify job finishes and PATCHes it.
+        # While that re-requested job is still queued or running, required is waited
+        # out past --ci-settle. The timeout and the poll cap still bound the wait.
+        pending = finish._names(last_ci.get("pending_checks"))
+        if evidence_run_ids and finish.EVIDENCE_VERIFY_CHECK in pending:
+            settling.append(finish.EVIDENCE_REQUIRED_CHECK)
         rerun = list(args.rerun_flaky)
         failing = finish._names(last_ci.get("failing_checks"))
-        if finish.EVIDENCE_CHECK_NAMES.intersection(failing):
+        # One evidence re-request per finish run, not one per check name. A check
+        # that shows up on a later poll does not earn a second `gh run rerun`.
+        if finish.EVIDENCE_CHECK_NAMES.intersection(failing) and not evidence_run_ids:
             if not verdict_loaded:
                 verdict_loaded = True
                 verdict_at = _finish_newest_verdict_at(args, config)
@@ -10038,7 +10046,8 @@ def _finish_wait_ci(args: argparse.Namespace, config: cfg.ProjectConfig) -> dict
             return _finish_ci_result("pass", "CI is green", **ctx)
         if action == finish.ACTION_FAILED:
             reason = summary
-            if evidence_run_ids:
+            evidence_still = finish.EVIDENCE_CHECK_NAMES.intersection(decision["names"])
+            if evidence_run_ids and evidence_still:
                 try:
                     repo = _owner_repo(config)
                 except ValueError:
@@ -10055,15 +10064,15 @@ def _finish_wait_ci(args: argparse.Namespace, config: cfg.ProjectConfig) -> dict
             if (
                 why is not None
                 and finish.EVIDENCE_VERIFY_CHECK in requested
-                and set(requested).issubset(finish.EVIDENCE_CHECK_NAMES)
+                and finish.EVIDENCE_REQUIRED_CHECK in requested
             ):
-                # The published check-run often has no Actions link of its own.
-                # Rerunning the verify job republishes it.
-                runs, why = github.failed_check_runs(
-                    args.pr, [finish.EVIDENCE_VERIFY_CHECK], cwd=args.root
-                )
+                # The published check-run has no Actions link of its own. Ask again
+                # without it — other checks in the request keep their own runs —
+                # and attach required to the verify job, which republishes it.
+                linked = [n for n in requested if n != finish.EVIDENCE_REQUIRED_CHECK]
+                runs, why = github.failed_check_runs(args.pr, linked, cwd=args.root)
                 if why is None:
-                    runs = dict.fromkeys(requested, runs[finish.EVIDENCE_VERIFY_CHECK])
+                    runs[finish.EVIDENCE_REQUIRED_CHECK] = runs[finish.EVIDENCE_VERIFY_CHECK]
             if why is not None:
                 return _finish_ci_result("fail", why, **ctx)
             # One rerun per Actions run: several failed checks can be jobs of one run, and

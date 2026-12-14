@@ -122,17 +122,21 @@ def _comparable_time(value: object) -> datetime | None:
 
 
 def newest_verdict_at(comments: object) -> datetime | None:
-    """``created_at`` of the latest review or jury verdict comment, or ``None``.
+    """``created_at`` of the latest trusted review or jury verdict comment, or ``None``.
 
     The header marker is what makes a comment a verdict; a mention further down is
     prose. ``created_at`` does not move when the comment is edited, which is the
-    same clock the evidence gate uses for "this comment's time".
+    same clock the evidence gate uses for "this comment's time". Trust is the same
+    rule as :func:`keel.evidence._is_trusted_source`: an untrusted comment, or one
+    that omits ``author_association``, cannot move the clock.
     """
     if not isinstance(comments, list):
         return None
     latest: datetime | None = None
     for item in comments:
         if not isinstance(item, dict):
+            continue
+        if not evidence._is_trusted_source(item):
             continue
         when = _comparable_time(item.get("created_at"))
         body = item.get("body")
@@ -148,10 +152,16 @@ def newest_verdict_at(comments: object) -> datetime | None:
 def stale_evidence_names(ci: object, verdict_at: datetime | None) -> list[str]:
     """Evidence checks whose latest failure completed strictly before ``verdict_at``.
 
-    Missing, unparsable, or equal-or-later completion is not stale. A real failure
-    — one that ran after the verdicts — must not be handed to the rerun allowlist.
+    Missing, unparsable, naive, or equal-or-later completion is not stale. A naive
+    ``verdict_at`` is not comparable with the UTC stamps the API returns, so it is
+    not stale either. A real failure — one that ran after the verdicts — must not
+    be handed to the rerun allowlist.
     """
-    if verdict_at is None or not isinstance(ci, dict):
+    if (
+        not isinstance(verdict_at, datetime)
+        or verdict_at.tzinfo is None
+        or not isinstance(ci, dict)
+    ):
         return []
     completed_at = ci.get("check_completed_at")
     if not isinstance(completed_at, Mapping):
