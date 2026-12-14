@@ -2,6 +2,7 @@
 
 import atexit
 import contextlib
+import dataclasses
 import errno
 import io
 import itertools
@@ -20171,7 +20172,11 @@ class TestPullRequestBase(unittest.TestCase):
         self.assertIs(cli._effective_base_config(config, None, root), config)
         with patch("keel.github.pr_base_ref_name", return_value=None) as looked:
             self.assertIs(cli._effective_base_config(config, 6054, root), config)
-        looked.assert_called_once()
+        looked.assert_called_once_with(6054, repo="acme/tmp", cwd=root)
+        no_owner = dataclasses.replace(config, owner="")
+        with patch("keel.github.pr_base_ref_name", return_value=None) as looked:
+            cli._effective_base_config(no_owner, 6054, root)
+        looked.assert_called_once_with(6054, repo=None, cwd=root)
         for same in ("", "develop", "  develop  "):
             with patch("keel.github.pr_base_ref_name", return_value=same):
                 self.assertIs(cli._effective_base_config(config, 6054, root), config)
@@ -20179,6 +20184,19 @@ class TestPullRequestBase(unittest.TestCase):
             replaced = cli._effective_base_config(config, 6054, root)
         self.assertEqual(replaced.base_branch, "ios/auto-sync")
         self.assertEqual(config.base_branch, "develop")
+
+    def test_capture_land_and_evidence_verify_resolve_the_pull_request_base(self):
+        # The lesson sink expands ``{base_branch}``: the writer (ship), the lander and
+        # the readers (merge, evidence-verify) must expand it against one base (#1585).
+        root, path = self._repo()
+        for argv in (
+            ["capture-land", path, "--root", root, "--pr", "6054"],
+            ["evidence-verify", path, "--root", root, "--pr", "6054"],
+        ):
+            with patch("keel.cli._effective_base_config", side_effect=RuntimeError("seen")) as h:
+                with self.assertRaises(RuntimeError):
+                    run(argv)
+            self.assertEqual(h.call_args.args[1:], (6054, root), argv[0])
 
     def test_ship_review_and_run_gates_use_the_pull_request_base(self):
         root, path = self._repo()

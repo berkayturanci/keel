@@ -57,10 +57,13 @@ selected GitHub transport.
 
 The branch that implementation work is forked from and PRs target. Ship, wrap, regression,
 review-all-day, and CI assessment all use it when computing diffs or deciding whether a
-branch is in scope. `ship`, `review`, `finish`, `merge`, and `run-gates` (when it is
-given a pull request) replace it for that run with the pull request's own base
-(`gh pr view --json baseRefName`) when the lookup returns a non-empty name, and keep
-this value when there is no pull request or the lookup fails or is empty (#1585).
+branch is in scope. `ship`, `review`, `finish`, `merge`, `capture-land`, `evidence-verify`,
+and `run-gates` (when it is given a pull request) replace it for that run with the pull
+request's own base (`gh pr view --json baseRefName --repo <owner>/<repo>`) when the lookup
+returns a non-empty name, and keep this value when there is no pull request or the lookup
+fails or is empty (#1585). A failed lookup falls back without a warning; the `(base …)`
+line shows which branch was used. The base must exist locally as `origin/<base>` or
+`<base>`: keel does not fetch it, and an unreadable diff is classified at the strictest tier.
 
 #### `platform`
 

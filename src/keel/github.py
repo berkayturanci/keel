@@ -296,17 +296,20 @@ def pr_state(pr: int | str, *, cwd: str | None = None, _run=None) -> str | None:
     return raw if raw in ("open", "merged", "closed") else None
 
 
-def pr_base_ref_name(pr: int | str, *, cwd: str | None = None, _run=None) -> str | None:
+def pr_base_ref_name(
+    pr: int | str, *, repo: str | None = None, cwd: str | None = None, _run=None
+) -> str | None:
     """The pull request's base branch, or ``None`` when ``gh`` could not say (#1585).
 
     ``gh pr view <pr> --json baseRefName``. ``None`` is a failed call or a blank
-    name; callers then keep the project's configured ``base_branch``.
+    name; callers then keep the project's configured ``base_branch``. ``repo``
+    (``owner/name``) pins the read like :func:`pr_labels`, so a fork's pull request
+    with the same number is never read instead.
     """
-    result = run_argv(
-        ["gh", "pr", "view", str(pr), "--json", "baseRefName", "--jq", ".baseRefName"],
-        cwd=cwd,
-        **_kw(_run),
-    )
+    argv = ["gh", "pr", "view", str(pr), "--json", "baseRefName", "--jq", ".baseRefName"]
+    if repo:
+        argv += ["--repo", repo]
+    result = run_argv(argv, cwd=cwd, **_kw(_run))
     if not result.ok:
         return None
     name = result.stdout.strip()

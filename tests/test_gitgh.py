@@ -509,6 +509,14 @@ class TestGitHub(unittest.TestCase):
         self.assertIsNone(github.pr_base_ref_name(1, _run=_Recorder(out="  \n")))
         self.assertIsNone(github.pr_base_ref_name(1, _run=_Recorder(code=1, err="no such pr")))
 
+    def test_pr_base_ref_name_pins_the_repository(self):
+        rec = _Recorder(out="main\n")
+        self.assertEqual(github.pr_base_ref_name(6, repo="acme/tmp", _run=rec), "main")
+        self.assertEqual(rec.calls[0][-2:], ["--repo", "acme/tmp"])
+        rec = _Recorder(out="main\n")
+        github.pr_base_ref_name(6, _run=rec)
+        self.assertNotIn("--repo", rec.calls[0])
+
     def test_pr_labels_argv_and_parse(self):
         rec = _Recorder(out="agent:claude\n\nbug\n")
         self.assertEqual(github.pr_labels(7, _run=rec), ["agent:claude", "bug"])

@@ -1793,7 +1793,10 @@ def _effective_base_config(
     """
     if pr is None:
         return config
-    resolved = ship.effective_base_branch(config.base_branch, github.pr_base_ref_name(pr, cwd=root))
+    repo = f"{config.owner}/{config.repo}" if config.owner and config.repo else None
+    resolved = ship.effective_base_branch(
+        config.base_branch, github.pr_base_ref_name(pr, repo=repo, cwd=root)
+    )
     if resolved == config.base_branch:
         return config
     return dataclasses.replace(config, base_branch=resolved)
@@ -3037,6 +3040,7 @@ def _cmd_capture_land(args: argparse.Namespace) -> int:
     except cfg.ConfigError as exc:
         print(str(exc), file=sys.stderr)
         return 1
+    config = _effective_base_config(config, args.pr, args.root)
 
     refusal = _land_write_refusal(args) if args.write else None
     if refusal is not None:
@@ -4902,6 +4906,7 @@ def _cmd_evidence_verify(args: argparse.Namespace) -> int:
     except cfg.ConfigError as exc:
         print(str(exc), file=sys.stderr)
         return 1
+    config = _effective_base_config(config, args.pr, args.root)
 
     try:
         artifacts = _load_evidence_artifacts(args, config)
