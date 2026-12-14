@@ -1462,8 +1462,15 @@ def _config_without_owner() -> str:
 class TestReviewEarlyAttribution(unittest.TestCase):
     """`keel review --live` refuses a gated PR with no agent: label before posting (#1504)."""
 
-    def _live(self, fetch, *extra):
-        reviews = _write(_two_reviews())
+    def _live(self, fetch, *extra, reviews=None):
+        # Concrete scopes: a thin verdict on the current head blocks before posting (#1590).
+        if reviews is None:
+            scope = "Checked `src/keel/evidence.py`."
+            reviews = [
+                {"reviewer": "Reviewer A", "verdict": "LGTM", "scope": scope},
+                {"reviewer": "Reviewer B", "verdict": "LGTM", "scope": scope},
+            ]
+        reviews = _write(reviews)
         calls = []
 
         def fake_run(argv, **kw):
@@ -1595,6 +1602,93 @@ class TestReviewEarlyAttribution(unittest.TestCase):
             rc, _, err, calls = self._live(_live_fetch_with_labels("keel:ship"), "--root", d)
         self.assertEqual(rc, 1)
         self.assertIn("gh pr edit 42 --add-label agent:claude --add-label model:opus", err)
+
+    def test_a_blocking_insubstantial_verdict_is_reported_and_nothing_is_posted(self):
+        thin = {
+            "body": "keel.review-verdict.v1\nreviewer: alice\nhead: abc123\n\nVerdict: LGTM\n",
+            "author_association": "OWNER",
+            "created_at": "2026-10-01T10:00:00Z",
+        }
+        base = _live_fetch_with_labels("keel:ship", "agent:claude", "model:opus")
+
+        def fetch(argv, **kw):
+            if argv[-1].endswith("/issues/42/comments"):
+                return _proc(json.dumps([thin]))
+            return base(argv, **kw)
+
+        rc, _, err, calls = self._live(fetch)
+        self.assertEqual(rc, 1)
+        self.assertIn("review-verdict-insubstantial", err)
+        self.assertIn("alice", err)
+        self.assertIn("concrete verdict", err)
+        self.assertIn("nothing is posted", err)
+        self.assertFalse(any("POST" in argv for argv in calls))
+
+    def test_a_pending_insubstantial_verdict_is_refused_and_nothing_is_posted(self):
+        """The bundle about to be posted is itself thin: no verdict is on the PR yet."""
+        reviews = [
+            {"reviewer": "Reviewer A", "verdict": "LGTM"},
+            {"reviewer": "Reviewer B", "verdict": "LGTM"},
+        ]
+        rc, _, err, calls = self._live(
+            _live_fetch_with_labels("keel:ship", "agent:claude", "model:opus"),
+            reviews=reviews,
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("review-verdict-insubstantial", err)
+        self.assertIn("nothing is posted", err)
+        self.assertFalse(any("POST" in argv or "PATCH" in argv for argv in calls))
+
+    def test_editing_an_older_comment_does_not_outrank_a_later_thin_verdict(self):
+        """An in-place edit keeps ``created_at``, so a newer thin verdict stays latest."""
+        older = {
+            "body": (
+                "keel.review-verdict.v1\nreviewer: reviewer-a\nhead: abc123\n\n"
+                "Verdict: LGTM\n\nScope reviewed: old text.\n\n"
+                "<!-- keel.run-id: run:rv-reviewer-a -->\n"
+            ),
+            "author_association": "OWNER",
+            "created_at": "2026-10-01T10:00:00Z",
+        }
+        later_thin = {
+            "body": (
+                "keel.review-verdict.v1\nreviewer: reviewer-a\nhead: abc123\n\nVerdict: LGTM\n"
+            ),
+            "author_association": "OWNER",
+            "created_at": "2026-10-01T11:00:00Z",
+        }
+        base = _live_fetch_with_labels("keel:ship", "agent:claude", "model:opus")
+
+        def fetch(argv, **kw):
+            if argv[-1].endswith("/issues/42/comments"):
+                return _proc(json.dumps([older, later_thin]))
+            return base(argv, **kw)
+
+        rc, _, err, calls = self._live(fetch)
+        self.assertEqual(rc, 1)
+        self.assertIn("review-verdict-insubstantial", err)
+        self.assertIn("nothing is posted", err)
+        self.assertFalse(any("POST" in argv or "PATCH" in argv for argv in calls))
+
+    def test_posting_a_concrete_verdict_replaces_that_reviewers_thin_one(self):
+        thin = {
+            "body": (
+                "keel.review-verdict.v1\nreviewer: reviewer-a\nhead: abc123\n\nVerdict: LGTM\n"
+            ),
+            "author_association": "OWNER",
+            "created_at": "2026-10-01T10:00:00Z",
+        }
+        base = _live_fetch_with_labels("keel:ship", "agent:claude", "model:opus")
+
+        def fetch(argv, **kw):
+            if argv[-1].endswith("/issues/42/comments"):
+                return _proc(json.dumps([thin]))
+            return base(argv, **kw)
+
+        rc, _, err, calls = self._live(fetch)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("review-verdict-insubstantial", err)
+        self.assertTrue(any("POST" in argv for argv in calls))
 
     def test_dry_run_never_reads_labels(self):
         reviews = _write(_two_reviews())

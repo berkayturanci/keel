@@ -969,17 +969,26 @@ class SwarmLandMergesThroughKeelMerge(unittest.TestCase):
         self._run(host, "--live", *self.CONSENT)
         self.assertEqual(
             [c[:4] for c in host.cli_calls if c[:2] == ["gh", "pr"]],
-            [["gh", "pr", "view", "10"], ["gh", "pr", "view", "11"]],
+            [
+                ["gh", "pr", "view", "10"],
+                ["gh", "pr", "view", "10"],
+                ["gh", "pr", "view", "11"],
+                ["gh", "pr", "view", "11"],
+            ],
         )
         fallback = _Host()
         code, _, err, _ = self._run(fallback, "--live", *self.CONSENT, record=False)
         self.assertEqual(code, 0, err)
         self.assertEqual(
-            [c[:5] for c in fallback.cli_calls if c[:2] == ["gh", "pr"]],
+            [c[:5] for c in fallback.cli_calls if c[:3] == ["gh", "pr", "list"]],
             [
                 ["gh", "pr", "list", "--head", "swarm/swarm-e2e/cluster-1-101"],
                 ["gh", "pr", "list", "--head", "swarm/swarm-e2e/cluster-1-102"],
             ],
+        )
+        self.assertEqual(
+            [c[3] for c in fallback.cli_calls if c[:3] == ["gh", "pr", "view"]],
+            ["10", "11"],
         )
         self.assertEqual([pr for pr, _, _ in fallback.merges], [10, 11])
 

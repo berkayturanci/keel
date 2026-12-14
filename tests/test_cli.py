@@ -4657,6 +4657,56 @@ class TestShip(unittest.TestCase):
         self.assertIn("WAIT  review-verdict-1", out)
         self.assertIn("WAIT  review-verdict-2", out)
 
+    def test_evidence_verify_prints_a_stale_insubstantial_verdict_as_a_note(self):
+        comments = [
+            {
+                "body": (
+                    "keel.review-verdict.v1\nreviewer: alice\nhead: oldsha\n\nVerdict: LGTM\n"
+                ),
+                "author_association": "OWNER",
+                "created_at": "2026-10-01T10:00:00Z",
+            },
+            {
+                "body": (
+                    "keel.review-verdict.v1\nreviewer: bob\nhead: abc123\n\n"
+                    "Verdict: LGTM\n\nChecked `src/keel/evidence.py`.\n"
+                ),
+                "author_association": "OWNER",
+                "created_at": "2026-10-01T11:00:00Z",
+            },
+        ]
+        rc, out, err = run(
+            [
+                "evidence-verify",
+                str(PROJECTS / "example-android.yaml"),
+                "--root",
+                str(REPO_ROOT),
+                "--pr",
+                "300",
+                "--head-sha",
+                "abc123",
+                "--pr-label",
+                "keel:ship",
+                "--pr-label",
+                "agent:codex",
+                "--reviewers",
+                "1",
+                "--no-jury",
+                "--phase",
+                "pre-merge",
+                "--pr-comments-json",
+                _write_raw(json.dumps(comments)),
+                "--issue-comments-json",
+                _write_raw("[]"),
+                "--pr-reviews-json",
+                _write_raw("[]"),
+            ]
+        )
+
+        self.assertNotEqual(rc, 1, err)
+        self.assertIn("NOTE  review-verdict-insubstantial:", out)
+        self.assertIn("earlier head", out)
+
     def test_evidence_verify_fail_human_output_has_fail_markers(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
@@ -11261,6 +11311,8 @@ class TestShipEarlyAttribution(unittest.TestCase):
         *extra,
         implementer=None,
         head_ref="main",
+        head_sha=None,
+        title="",
         comments=None,
         reviews=None,
         record=None,
@@ -11283,7 +11335,13 @@ class TestShipEarlyAttribution(unittest.TestCase):
             self.requests.append("/".join(args))
             if pr_error is not None:
                 raise pr_error
-            return {"head": {"ref": head_ref}}
+            head = {"ref": head_ref}
+            if head_sha:
+                head["sha"] = head_sha
+            payload = {"head": head}
+            if title:
+                payload["title"] = title
+            return payload
 
         with (
             tempfile.TemporaryDirectory() as d,
@@ -11441,7 +11499,7 @@ class TestShipEarlyAttribution(unittest.TestCase):
                     ),
                 ):
                     reviewed = cli._review_attribution_problem(args, config, ctx) is not None
-                    shipped, _ = cli._ship_pr_governance(args, config, labels)
+                    shipped, _, _ = cli._ship_pr_governance(args, config, labels)
                     self.assertEqual(reviewed, shipped)
 
     def test_dry_run_reports_but_does_not_fail(self):
@@ -11477,6 +11535,178 @@ class TestShipEarlyAttribution(unittest.TestCase):
         rc, _, err = self._ship([self.GATED, "keel:evidence-waived"], *self.LIVE)
         self.assertEqual(rc, 0)
         self.assertNotIn("attribution", err)
+
+    def test_a_blocking_insubstantial_verdict_is_reported_before_the_gates(self):
+        thin = {
+            "body": "keel.review-verdict.v1\nreviewer: alice\nhead: abc123\n\nVerdict: LGTM\n",
+            "author_association": "OWNER",
+            "created_at": "2026-10-01T10:00:00Z",
+        }
+        labels = [self.GATED, "agent:claude", "model:opus"]
+        rc, _, err = self._ship(
+            labels, *self.LIVE, comments=[thin], head_sha="abc123", title="Fix the gate"
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("review-verdict-insubstantial", err)
+        self.assertIn("alice", err)
+        self.assertIn("concrete verdict", err)
+
+    def test_a_blocking_insubstantial_verdict_is_an_error_payload(self):
+        thin = {
+            "body": "keel.review-verdict.v1\nreviewer: alice\nhead: abc123\n\nVerdict: LGTM\n",
+            "author_association": "OWNER",
+        }
+        labels = [self.GATED, "agent:claude", "model:opus"]
+        rc, out, _ = self._ship(labels, *self.LIVE, "--json", comments=[thin], head_sha="abc123")
+        self.assertEqual(rc, 1)
+        self.assertIn("review-verdict-insubstantial", json.loads(out)["error"])
+
+    def test_a_dry_run_warns_about_a_blocking_insubstantial_verdict(self):
+        thin = {
+            "body": "keel.review-verdict.v1\nreviewer: alice\nhead: abc123\n\nVerdict: LGTM\n",
+            "author_association": "OWNER",
+        }
+        labels = [self.GATED, "agent:claude", "model:opus"]
+        rc, _, err = self._ship(labels, comments=[thin], head_sha="abc123")
+        self.assertEqual(rc, 0)
+        self.assertIn("warning: review-verdict-insubstantial:", err)
+
+    def test_an_insubstantial_verdict_on_an_older_head_does_not_refuse_ship(self):
+        thin = {
+            "body": "keel.review-verdict.v1\nreviewer: alice\nhead: oldsha\n\nVerdict: LGTM\n",
+            "author_association": "OWNER",
+            "created_at": "2026-10-01T10:00:00Z",
+        }
+        concrete = {
+            "body": (
+                "keel.review-verdict.v1\nreviewer: bob\nhead: abc123\n\n"
+                "Verdict: LGTM\n\nChecked `src/keel/evidence.py`.\n"
+            ),
+            "author_association": "OWNER",
+            "created_at": "2026-10-01T11:00:00Z",
+        }
+        labels = [self.GATED, "agent:claude", "model:opus"]
+        rc, _, err = self._ship(labels, *self.LIVE, comments=[thin, concrete], head_sha="abc123")
+        self.assertEqual(rc, 0)
+        self.assertNotIn("review-verdict-insubstantial", err)
+
+
+class TestInsubstantialEarlyCheckEdges(unittest.TestCase):
+    """Branches of the pre-merge substance check that a live PR does not hit."""
+
+    def test_a_minor_finding_and_a_blank_message_do_not_become_a_refusal(self):
+        self.assertIsNone(
+            cli._insubstantial_refusal([{"severity": "minor", "message": "x"}], posting=True)
+        )
+        text = cli._insubstantial_refusal([{"severity": "major"}], posting=False)
+        self.assertIn("review-verdict-insubstantial:", text)
+
+    def test_missing_comment_lists_are_read_as_empty(self):
+        items = cli._review_context_items({}, ["keel.review-verdict.v1\n"])
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["author_association"], "OWNER")
+        self.assertEqual(items[0]["created_at"], cli._PENDING_VERDICT_AT)
+
+    def test_an_edited_comment_keeps_its_created_at(self):
+        from keel.review import PostTarget
+
+        post = PostTarget(
+            artifact="review-verdict",
+            target_kind="pr",
+            target_number=1,
+            run_id="run:rv-a",
+            marker="keel.review-verdict.v1",
+            body="new",
+        )
+        matched = {
+            "body": "keel.review-verdict.v1\n<!-- keel.run-id: run:rv-a -->\n",
+            "created_at": "2026-10-01T10:00:00Z",
+        }
+        self.assertEqual(cli._pending_verdict_created_at("nope", post), cli._PENDING_VERDICT_AT)
+        self.assertEqual(
+            cli._pending_verdict_created_at(["not-a-comment"], post), cli._PENDING_VERDICT_AT
+        )
+        self.assertEqual(cli._pending_verdict_created_at([], post), cli._PENDING_VERDICT_AT)
+        self.assertEqual(
+            cli._pending_verdict_created_at(["not-a-comment", matched], post),
+            "2026-10-01T10:00:00Z",
+        )
+        self.assertEqual(
+            cli._pending_verdict_created_at(
+                [
+                    {**matched, "created_at": ""},
+                ],
+                post,
+            ),
+            cli._PENDING_VERDICT_AT,
+        )
+        self.assertEqual(
+            cli._pending_verdict_created_at(
+                [
+                    {**matched, "created_at": 1},
+                ],
+                post,
+            ),
+            cli._PENDING_VERDICT_AT,
+        )
+        items = cli._review_context_items(
+            {},
+            ["new", "other"],
+            pending_created_at=["2026-10-01T10:00:00Z"],
+        )
+        self.assertEqual(items[0]["created_at"], "2026-10-01T10:00:00Z")
+        self.assertEqual(items[1]["created_at"], cli._PENDING_VERDICT_AT)
+
+    def test_review_skips_an_unknown_head_and_a_non_list_context(self):
+        config = cli.cfg.load_config(str(PROJECTS / "example-android.yaml"))
+        args = Namespace(pr=1, root=str(REPO_ROOT))
+        ctx = {
+            "pr_labels": ["keel:ship"],
+            "head_ref": 1,
+            "head_sha": "",
+            "pr_comments": "nope",
+            "pr_reviews": "nope",
+            "pr_title": 1,
+            "covered_heads": "nope",
+        }
+        with patch("keel.cli._merge_ledger_record", return_value=None):
+            self.assertIsNone(cli._review_insubstantial_problem(args, config, ctx, []))
+            ctx["head_sha"] = "abc123"
+            self.assertIsNone(cli._review_insubstantial_problem(args, config, ctx, []))
+
+    def test_ship_skips_a_missing_context_and_odd_comment_shapes(self):
+        self.assertIsNone(cli._ship_insubstantial_problem(None))
+        self.assertIsNone(cli._ship_insubstantial_problem({"head_sha": ""}))
+        self.assertIsNone(
+            cli._ship_insubstantial_problem(
+                {
+                    "head_sha": "abc123",
+                    "comments": "nope",
+                    "reviews": "nope",
+                    "covered_heads": "nope",
+                    "pr_title": 1,
+                }
+            )
+        )
+
+
+class TestPullRequestTitle(unittest.TestCase):
+    """``verdict_reviewers`` on a landing reads the pull request title (#1590)."""
+
+    def _title(self, result):
+        with patch("keel.cli.run_argv", return_value=result):
+            return cli._pull_request_title(10, cwd=".")
+
+    def test_reads_a_string_title(self):
+        result = CommandResult(True, 0, "", stdout='{"title": "Fix src/keel/evidence.py"}')
+        self.assertEqual(self._title(result), "Fix src/keel/evidence.py")
+
+    def test_a_failed_or_unreadable_view_is_blank(self):
+        self.assertEqual(self._title(CommandResult(False, 1, "no")), "")
+        self.assertEqual(self._title(CommandResult(True, 0, "", stdout="not-json")), "")
+        self.assertEqual(self._title(CommandResult(True, 0, "", stdout="[]")), "")
+        self.assertEqual(self._title(CommandResult(True, 0, "", stdout="{}")), "")
+        self.assertEqual(self._title(CommandResult(True, 0, "", stdout='{"title": 1}')), "")
 
 
 class TestShipCiVisibility(unittest.TestCase):

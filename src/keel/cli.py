@@ -2200,10 +2200,10 @@ def _cmd_ship(args: argparse.Namespace) -> int:
             repo=f"{config.owner}/{config.repo}" if config.owner and config.repo else None,
             cwd=args.root,
         )
-        governed, ledger_implementer = (
+        governed, ledger_implementer, pr_context = (
             _ship_pr_governance(args, config, early_labels)
             if early_labels is not None
-            else (False, None)
+            else (False, None, None)
         )
         if governed:
             early = evidence.early_attribution_check(
@@ -2222,6 +2222,20 @@ def _cmd_ship(args: argparse.Namespace) -> int:
                     return 1
                 else:
                     print(report_text, file=sys.stderr)
+                    return 1
+            substance = _ship_insubstantial_problem(pr_context)
+            if substance:
+                if not args.live:
+                    print(f"warning: {substance}", file=sys.stderr)
+                elif args.json:
+                    print(
+                        json.dumps(
+                            {"contract": contract, "error": substance}, indent=2, sort_keys=True
+                        )
+                    )
+                    return 1
+                else:
+                    print(substance, file=sys.stderr)
                     return 1
     # The local base branch may lag behind the remote after a branch merged the
     # current base.  Use the fetched remote tip as the canonical comparison point
@@ -4330,7 +4344,7 @@ def _soft_fetch(fetch: Callable[[], Any]) -> Any:
 
 def _ship_pr_governance(
     args: argparse.Namespace, config: cfg.ProjectConfig, labels: list[str]
-) -> tuple[bool, str | None]:
+) -> tuple[bool, str | None, dict[str, Any]]:
     """Whether the evidence gate governs ``keel ship --pr N``'s PR, and its implementer (#1504).
 
     The same decision `keel review` reaches for the same pull request: the PR's *own* head
@@ -4345,6 +4359,10 @@ def _ship_pr_governance(
     pr = _soft_fetch(lambda: _gh_json(pr_ref, cwd=args.root)) if owner_known else None
     head = pr.get("head") if isinstance(pr, dict) else None
     head_ref = head.get("ref") if isinstance(head, dict) else None
+    head_sha = head.get("sha") if isinstance(head, dict) else None
+    if not isinstance(head_sha, str) or not head_sha:
+        head_sha = None
+    pr_title = pr.get("title") if isinstance(pr, dict) and isinstance(pr.get("title"), str) else ""
     comments = (
         _soft_fetch(
             lambda: _gh_json_list(
@@ -4368,7 +4386,19 @@ def _ship_pr_governance(
         pr_reviews=reviews,
         ledger_record=record,
     )
-    return governed, evidence.ledger_implementer(record)
+    return (
+        governed,
+        evidence.ledger_implementer(record),
+        {
+            "comments": comments if isinstance(comments, list) else [],
+            "reviews": reviews if isinstance(reviews, list) else [],
+            "head_sha": head_sha,
+            "pr_title": pr_title,
+            # The early check only reports a verdict pinned to the current head.
+            # Covered ancestors are earlier heads and do not block (#1590).
+            "covered_heads": (),
+        },
+    )
 
 
 def _attribution_gate_enforced(
@@ -4397,6 +4427,153 @@ def _attribution_gate_enforced(
             ledger_records=_ship_run_records(ledger_record),
         )["enforced"]
     )
+
+
+def _insubstantial_refusal(findings: list[dict[str, Any]], *, posting: bool) -> str | None:
+    """The one-line refusal when an insubstantial verdict would block the merge (#1590)."""
+    blocking = [finding for finding in findings if finding.get("severity") == "major"]
+    if not blocking:
+        return None
+    detail = "; ".join(str(finding.get("message") or "") for finding in blocking)
+    lead = "refused, nothing is posted: " if posting else ""
+    return (
+        f"{lead}review-verdict-insubstantial: {detail} "
+        "Ask that reviewer for a concrete verdict pinned to the current head."
+    )
+
+
+#: Sorts after any comment GitHub has already stamped. A brand-new post gets this.
+#: An edit keeps the comment's real ``created_at`` instead (#1590).
+_PENDING_VERDICT_AT = "9999-12-31T23:59:59Z"
+
+
+def _pending_verdict_created_at(comments: object, post: review.PostTarget) -> str:
+    """When the pending verdict will sit once posted.
+
+    A new comment sorts last. An edit of an existing marker/run-id comment keeps
+    that comment's ``created_at`` — ``github.edit_issue_comment`` does not move
+    it, and the gate orders by ``created_at`` — so a newer verdict from the same
+    reviewer stays newer (#1590).
+    """
+    if not isinstance(comments, list):
+        return _PENDING_VERDICT_AT
+    match = _find_comment_match(
+        [comment for comment in comments if isinstance(comment, dict)],
+        marker=post.marker,
+        run_id=post.run_id,
+    )
+    if match is None:
+        return _PENDING_VERDICT_AT
+    stamped = match.get("created_at")
+    if isinstance(stamped, str) and stamped:
+        return stamped
+    return _PENDING_VERDICT_AT
+
+
+def _review_context_items(
+    artifacts_ctx: dict[str, Any],
+    pending_bodies: list[str],
+    *,
+    pending_created_at: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Comments and reviews already on the PR, then the verdicts this run would post.
+
+    A body with no stamp sorts after anything already posted (``created_at`` is
+    lexical), so a concrete verdict this run is about to post replaces that
+    reviewer's thin one. A stamp is the existing comment's ``created_at`` when
+    this run will edit it in place.
+    """
+    stamps = pending_created_at or ()
+    pending = [
+        {
+            "body": body,
+            "author_association": "OWNER",
+            "created_at": stamps[index] if index < len(stamps) else _PENDING_VERDICT_AT,
+        }
+        for index, body in enumerate(pending_bodies)
+    ]
+    comments = artifacts_ctx.get("pr_comments")
+    reviews = artifacts_ctx.get("pr_reviews")
+    return [
+        *(comments if isinstance(comments, list) else []),
+        *(reviews if isinstance(reviews, list) else []),
+        *pending,
+    ]
+
+
+def _review_insubstantial_problem(
+    args: argparse.Namespace,
+    config: cfg.ProjectConfig,
+    artifacts_ctx: dict[str, Any],
+    pending_posts: list[review.PostTarget],
+) -> str | None:
+    """The refusal ``keel review --live`` prints for a blocking insubstantial verdict.
+
+    Same gate as attribution: a pull request the evidence gate does not govern is
+    never refused here. Labels that are absent or ``None`` are unknown, not empty.
+    """
+    labels = artifacts_ctx.get("pr_labels")
+    if not isinstance(labels, list):
+        return None
+    comments = artifacts_ctx.get("pr_comments")
+    reviews = artifacts_ctx.get("pr_reviews")
+    head_ref = artifacts_ctx.get("head_ref")
+    if not _attribution_gate_enforced(
+        config,
+        labels,
+        head_ref=head_ref if isinstance(head_ref, str) else None,
+        pr_comments=comments if isinstance(comments, list) else None,
+        pr_reviews=reviews if isinstance(reviews, list) else None,
+        ledger_record=_merge_ledger_record(args, config),
+    ):
+        return None
+    head_sha = artifacts_ctx.get("head_sha")
+    if not isinstance(head_sha, str) or not head_sha:
+        return None
+    covered = artifacts_ctx.get("covered_heads") or ()
+    findings = evidence.blocking_insubstantial_verdicts(
+        _review_context_items(
+            artifacts_ctx,
+            [post.body for post in pending_posts],
+            pending_created_at=[
+                _pending_verdict_created_at(comments, post) for post in pending_posts
+            ],
+        ),
+        head_sha=head_sha,
+        covered_heads=covered if isinstance(covered, (list, tuple)) else (),
+        enforced=True,
+        pr_title=artifacts_ctx.get("pr_title")
+        if isinstance(artifacts_ctx.get("pr_title"), str)
+        else "",
+    )
+    return _insubstantial_refusal(findings, posting=True)
+
+
+def _ship_insubstantial_problem(context: dict[str, Any] | None) -> str | None:
+    """The refusal ``keel ship`` prints for a blocking insubstantial verdict (#1590).
+
+    ``context`` is what :func:`_ship_pr_governance` already read. No head means the
+    pin cannot be checked, so this stays quiet and the merge gate still decides.
+    """
+    if not isinstance(context, dict):
+        return None
+    head_sha = context.get("head_sha")
+    if not isinstance(head_sha, str) or not head_sha:
+        return None
+    comments = context.get("comments")
+    reviews = context.get("reviews")
+    covered = context.get("covered_heads") or ()
+    findings = evidence.blocking_insubstantial_verdicts(
+        [
+            *(comments if isinstance(comments, list) else []),
+            *(reviews if isinstance(reviews, list) else []),
+        ],
+        head_sha=head_sha,
+        covered_heads=covered if isinstance(covered, (list, tuple)) else (),
+        enforced=True,
+        pr_title=context.get("pr_title") if isinstance(context.get("pr_title"), str) else "",
+    )
+    return _insubstantial_refusal(findings, posting=False)
 
 
 def _review_attribution_problem(
@@ -4641,6 +4818,19 @@ def _cmd_review(args: argparse.Namespace) -> int:
     except review.ReviewError as exc:
         print(str(exc), file=sys.stderr)
         return 1
+
+    if not dry_run:
+        # After the plan exists, so a verdict this run is about to post counts as the
+        # reviewer's latest. The same findings `keel merge` would block on (#1590).
+        substance_problem = _review_insubstantial_problem(
+            args,
+            config,
+            artifacts_ctx,
+            [post for post in plan.posts if post.artifact == "review-verdict"],
+        )
+        if substance_problem is not None:
+            print(substance_problem, file=sys.stderr)
+            return 1
 
     posted: list[dict[str, object]] = []
     for post in plan.posts:
@@ -5262,6 +5452,8 @@ def _cmd_evidence_verify(args: argparse.Namespace) -> int:
         for finding in report.get("findings", []):
             severity = "FAIL" if finding.get("severity") == "major" else "WARN"
             print(f"  {severity:>4}  {finding['id']}: {finding['message']}")
+        for note in report.get("notes") or []:
+            print(f"  NOTE  {note['id']}: {note['message']}")
     if report["status"] == "pass":
         return 0
     if report["status"] == "waiting":
@@ -9089,6 +9281,26 @@ def _swarm_issue_closed(owner_repo: str, number: int, *, cwd: str) -> bool:
     return issue.get("state") == "closed"
 
 
+def _pull_request_title(number: int, *, cwd: str) -> str:
+    """The pull request's title, or ``""`` when the host does not give one.
+
+    :func:`keel.evidence.verdict_reviewers` uses it for the same novelty check the
+    merge gate does. A failed or unreadable reply leaves the title blank rather than
+    holding the closure: the gate already refused a title restatement before landing.
+    """
+    result = run_argv(["gh", "pr", "view", str(number), "--json", "title"], cwd=cwd)
+    if not result.ok:
+        return ""
+    try:
+        payload = json.loads(result.stdout or "{}")
+    except json.JSONDecodeError:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    title = payload.get("title")
+    return title if isinstance(title, str) else ""
+
+
 def _swarm_land_close(
     args: argparse.Namespace, config: cfg.ProjectConfig, swarm_id: str
 ) -> Callable[[swarm.SwarmCluster, int, Any], swarm.ClusterClosure]:
@@ -9166,7 +9378,10 @@ def _swarm_land_close(
                 prior,
                 head_sha=merged.head_sha,
                 reviewers=evidence.verdict_reviewers(
-                    pr_comments, head_sha=merged.head_sha, covered_heads=merged.covered_heads
+                    pr_comments,
+                    head_sha=merged.head_sha,
+                    covered_heads=merged.covered_heads,
+                    pr_title=_pull_request_title(pr, cwd=args.root),
                 ),
                 run_context=ledger.build_run_context(
                     host_agent=_swarm_overrides(args).host_agent,

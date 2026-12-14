@@ -1298,7 +1298,17 @@ which is the point — an explicit operator act stays distinguishable from armin
   `ABSTAIN`, an unknown word, or no `Verdict:` line — is a blocking
   `review-verdict-not-approved` finding naming the reviewer and head, so a rejection holds the
   merge rather than being outvoted by another reviewer's approval. A verdict must also **name something
-  concrete**, or it is refused as a receipt (#926): an anchor — a path, a
+  concrete**, or it is refused as a receipt (#926). That refusal blocks only when the
+  insubstantial verdict is the reviewer's latest among the verdicts that answer for this
+  head and it is pinned to the current head (#1590): verdicts are grouped by reviewer and
+  ordered by comment time, and the count uses the pull request title, so a verdict that
+  only restates the title does not count on the current head or a covered ancestor. An
+  older insubstantial verdict that a newer one from the same reviewer answering for this
+  head replaces, or one pinned to an earlier head, is a note (`notes` on the report) and
+  does not block. A later verdict pinned to some other commit does not clear a thin verdict
+  on the current head. The required count still needs that many substantial verdicts on the
+  current head. The same check runs in
+  `keel review --live` and `keel ship --pr N`, before merge. Concrete means an anchor — a path, a
   `file.py:42`, a backticked token, or a called `module.function()` — or two of the
   unbackticked forms (a bare filename, a dotted `module.symbol` carrying an
   underscore or a capital, a lowercase `snake_case` identifier), or a free-form

@@ -461,14 +461,25 @@ def verify(
     del pr_body  # Explicitly not accepted as evidence.
     items = required_items(review_contract, dry_run=dry_run, enforced=enforced, phase=phase)
     deferred = set(deferrals)
+    # One tally, with the pull request's title. Counts, vendor provenance, substance
+    # and not-approved all read this result, so a title restatement cannot count in
+    # one of them and be refused in another (#1590).
+    review_items = [*(pr_comments or []), *(pr_reviews or [])]
+    tally = _review_tally(
+        review_items,
+        head_sha=head_sha,
+        covered_heads=covered_heads,
+        enforced=enforced,
+        pr_title=pr_title,
+    )
     counts = _evidence_counts(
         pr_comments=pr_comments or [],
         issue_comments=issue_comments or [],
-        pr_reviews=pr_reviews or [],
         head_sha=head_sha,
         covered_heads=covered_heads,
         enforced=enforced,
         ledger_record=ledger_record,
+        review_tally=tally,
     )
     findings = _run_context_findings(
         pr_comments=pr_comments or [],
@@ -552,34 +563,16 @@ def verify(
         review_contract,
         items=items,
         deferred=deferred,
-        pr_comments=pr_comments or [],
-        pr_reviews=pr_reviews or [],
-        head_sha=head_sha,
-        covered_heads=covered_heads,
-        enforced=enforced,
+        review_tally=tally,
     )
     if distinct is not None:
         findings = [*findings, distinct]
-    substance = _verdict_substance_findings(
-        [*(pr_comments or []), *(pr_reviews or [])],
-        head_sha=head_sha,
-        covered_heads=covered_heads,
-        enforced=enforced,
-        pr_title=pr_title,
-    )
+    substance, substance_notes = _substance_from_tally(tally, enforced=enforced)
     findings = [*findings, *substance]
     # A reviewer whose standing verdict does not approve holds the merge by name (#1426):
     # the counts above leave them out, and this says why instead of letting another
-    # reviewer's approval make up the number.
-    findings = [
-        *findings,
-        *_verdict_not_approved_findings(
-            [*(pr_comments or []), *(pr_reviews or [])],
-            head_sha=head_sha,
-            covered_heads=covered_heads,
-            enforced=enforced,
-        ),
-    ]
+    # reviewer's approval make up the number. Same tally as the counts (#1590).
+    findings = [*findings, *_not_approved_findings(tally, enforced=enforced)]
     if jury_refusal is not None:
         findings = [*findings, jury_refusal]
     findings = [
@@ -633,6 +626,7 @@ def verify(
         "results": results,
         "counts": counts,
         "findings": findings,
+        "notes": substance_notes,
         "comment_consensus": consensus,
     }
 
@@ -788,36 +782,79 @@ def _minimum_jury_vendors(review_contract: dict[str, Any]) -> int:
     return DEFAULT_MINIMUM_JURY_VENDORS
 
 
-def _verdict_substance_findings(
-    items: list[dict[str, Any]],
-    *,
-    head_sha: str | None,
-    covered_heads: Collection[str] = (),
-    enforced: bool,
-    pr_title: str,
-) -> list[dict[str, Any]]:
-    """One finding per verdict refused for naming nothing concrete (#926).
+def _insubstantial_note(key: str, reason: str, why: str) -> dict[str, str]:
+    """A stale insubstantial verdict, reported beside the findings and never blocking."""
+    if why == "replaced":
+        tail = "Not blocking: a newer verdict from this reviewer replaces it."
+    else:
+        tail = "Not blocking: pinned to an earlier head."
+    return {
+        "id": "review-verdict-insubstantial",
+        "message": f"{key}: {reason}. {tail}",
+    }
 
-    Reported rather than dropped. A verdict silently not counted surfaces as
-    "missing required evidence: review-verdict-2", which sends the operator
-    looking for a comment that is sitting right there — the reason has to say
-    the verdict was read and found to be a receipt.
 
-    ``minor`` when the gate is not enforced, mirroring the other content
-    findings: an advisory run should say what it saw without failing.
+def _substance_from_tally(
+    tally: _ReviewTally, *, enforced: bool
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Blocking insubstantial findings, and the notes for the ones that do not block.
+
+    A finding is ``minor`` when the gate is not enforced, mirroring the other
+    content findings: an advisory run should say what it saw without failing.
     """
-    _, rejected = _review_evidence_keys_and_rejections(
-        items, head_sha=head_sha, covered_heads=covered_heads, enforced=enforced, pr_title=pr_title
-    )
-    return [
+    findings = [
         {
             "id": "review-verdict-insubstantial",
             "severity": "major" if enforced else "minor",
             "kind": "review",
             "message": f"{key}: {reason}.",
         }
-        for key, reason in sorted(rejected)
+        for key, reason in sorted(tally.insubstantial)
     ]
+    notes = [_insubstantial_note(key, reason, why) for key, reason, why in sorted(tally.notes)]
+    return findings, notes
+
+
+def _verdict_substance_report(
+    items: list[dict[str, Any]],
+    *,
+    head_sha: str | None,
+    covered_heads: Collection[str] = (),
+    enforced: bool,
+    pr_title: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Blocking insubstantial findings, and the notes for the ones that do not block.
+
+    One implementation of the #1590 rule, shared by the pre-merge surfaces
+    (:func:`blocking_insubstantial_verdicts`). :func:`verify` uses the same
+    reading off the tally it already built, so the two cannot diverge. A finding
+    is ``minor`` when the gate is not enforced.
+    """
+    tally = _review_tally(
+        items, head_sha=head_sha, covered_heads=covered_heads, enforced=enforced, pr_title=pr_title
+    )
+    return _substance_from_tally(tally, enforced=enforced)
+
+
+def blocking_insubstantial_verdicts(
+    items: list[dict[str, Any]],
+    *,
+    head_sha: str | None,
+    covered_heads: Collection[str] = (),
+    enforced: bool = True,
+    pr_title: str = "",
+) -> list[dict[str, Any]]:
+    """The insubstantial-verdict findings :func:`verify` would block on (#1590).
+
+    The same report, not a second reading of the rule. ``keel review --live`` and
+    ``keel ship`` call this before the merge so a blocking verdict is said before
+    the CI wait. Notes (a replaced verdict, or one pinned to an earlier head) are
+    not included: they do not block.
+    """
+    findings, _notes = _verdict_substance_report(
+        items, head_sha=head_sha, covered_heads=covered_heads, enforced=enforced, pr_title=pr_title
+    )
+    return findings
 
 
 def _malformed_marker_findings(
@@ -862,17 +899,14 @@ def _distinct_vendor_finding(
     *,
     items: tuple[EvidenceItem, ...],
     deferred: set[str],
-    pr_comments: list[dict[str, Any]],
-    pr_reviews: list[dict[str, Any]],
-    head_sha: str | None,
-    covered_heads: Collection[str] = (),
-    enforced: bool,
+    review_tally: _ReviewTally,
 ) -> dict[str, Any] | None:
     """Return a blocking finding when the optional vendor-distinctness check fails.
 
     Off by default: ``None`` unless ``reviewers.require_distinct_vendors`` is set
     on the contract. Skipped when review evidence is deferred so the knob never
-    overrides an explicit deferral.
+    overrides an explicit deferral. Vendors are the tally :func:`verify` already
+    built with the pull request title, so a title restatement lends no vendor (#1590).
     """
     if not _require_distinct_vendors(review_contract):
         return None
@@ -881,12 +915,7 @@ def _distinct_vendor_finding(
     required = sum(1 for item in items if item.kind == "review" and item.id not in deferred)
     if required <= 0:
         return None
-    provenance = _review_vendor_provenance(
-        [*pr_comments, *pr_reviews],
-        head_sha=head_sha,
-        covered_heads=covered_heads,
-        enforced=enforced,
-    )
+    provenance = review_tally.vendors
     if review_panel(review_contract) == JURY_PANEL:
         result = panel_vendor_check(
             list(provenance.values()),
@@ -950,18 +979,17 @@ def _evidence_counts(
     *,
     pr_comments: list[dict[str, Any]],
     issue_comments: list[dict[str, Any]],
-    pr_reviews: list[dict[str, Any]],
     head_sha: str | None = None,
     covered_heads: Collection[str] = (),
     enforced: bool = True,
     ledger_record: dict[str, Any] | None = None,
+    review_tally: _ReviewTally,
 ) -> dict[str, int]:
-    review_keys = _review_evidence_keys(
-        [*pr_comments, *pr_reviews],
-        head_sha=head_sha,
-        covered_heads=covered_heads,
-        enforced=enforced,
-    )
+    """Count each artifact. Review verdicts are ``review_tally``'s accepted keys.
+
+    That tally was built with the pull request title, so a verdict that only
+    restates the title does not count here either (#1590).
+    """
     return {
         "closure_pr": sum(
             _is_closure_comment(comment, enforced=enforced, record=ledger_record)
@@ -971,7 +999,7 @@ def _evidence_counts(
             _is_closure_comment(comment, enforced=enforced, record=ledger_record)
             for comment in issue_comments
         ),
-        "review_verdict": len(review_keys),
+        "review_verdict": len(review_tally.accepted),
         # The jury requirement is met by the *standing* jury verdict at the head, and only
         # when its consensus approves (#1429); a rejection is reported by
         # `_jury_not_approved_finding` rather than counted.
@@ -1246,8 +1274,9 @@ def count_review_verdicts(
     This is the same evidence-side counting the verify report uses for the
     ``review`` items: it collapses idempotent re-posts by the same reviewer to
     one verdict and only counts trusted, head-bound verdicts whose reviewer's
-    latest ``Verdict:`` line approves (#1426) — a reviewer who requested changes
-    reviewed, but did not pass, the change. Reused by capture reconcile to
+    latest ``Verdict:`` line approves and has substance (#1426, #1590) — a
+    reviewer who requested changes, or whose latest verdict is thin, reviewed
+    but did not pass the change. Reused by capture reconcile to
     cross-check the ledger's recorded reviewer count.
     """
     keys = _review_evidence_keys(
@@ -1280,19 +1309,25 @@ def verdict_reviewers(
     head_sha: str | None = None,
     covered_heads: Collection[str] = (),
     enforced: bool = True,
+    pr_title: str = "",
 ) -> tuple[str, ...]:
     """The reviewers whose verdicts count for ``head_sha``, by name, sorted (#1422).
 
     The verdicts :func:`verify` counts toward ``review-verdict-N`` — trusted, head-pinned,
     with substance, and approving at the reviewer's latest word (#1426), so a reviewer who
     requested changes is not listed as having passed it — named by their ``reviewer:``
-    field, else by the commenter's login. A
-    verdict keyed only by its body names nobody and is left out. This is what a closure
-    comment written after the merge says reviewed the change, read off the pull request
-    rather than recalled.
+    field, else by the commenter's login. ``pr_title`` is the same novelty check the
+    gate uses: a verdict that only restates the title is not named as having passed
+    (#1590). A verdict keyed only by its body names nobody and is left out. This is what
+    a closure comment written after the merge says reviewed the change, read off the pull
+    request rather than recalled.
     """
     keys = _review_evidence_keys(
-        items, head_sha=head_sha, covered_heads=covered_heads, enforced=enforced
+        items,
+        head_sha=head_sha,
+        covered_heads=covered_heads,
+        enforced=enforced,
+        pr_title=pr_title,
     )
     names = []
     for key in keys:
@@ -1308,16 +1343,22 @@ class _ReviewTally:
 
     ``accepted`` are the reviewer keys whose verdict counts toward ``review-verdict-N``;
     ``vendors`` maps each of them to its declared vendor (or ``None``). ``insubstantial``
-    are the ``(key, reason)`` pairs refused for naming nothing (#926), and
-    ``not_approved`` the ``(key, token, head)`` triples of reviewers whose standing
-    verdict does not approve (``token`` is ``None`` when it has no readable
-    ``Verdict:`` line). Both refusals are reported, never dropped.
+    are the ``(key, reason)`` pairs refused for naming nothing (#926) — only a reviewer's
+    latest verdict among those that answer for this head, and only when it is pinned to
+    the current head (#1590). ``notes`` are the older insubstantial verdicts that do not
+    block. ``not_approved`` are the ``(key, token, head)`` triples of reviewers whose
+    standing verdict does not approve (``token`` is ``None`` when it has no readable
+    ``Verdict:`` line). Refusals are reported, never dropped.
     """
 
     accepted: frozenset[str]
     vendors: dict[str, str | None]
     insubstantial: tuple[tuple[str, str], ...]
     not_approved: tuple[tuple[str, str | None, str], ...]
+    #: ``(key, reason, why)`` for an insubstantial verdict that does not block (#1590).
+    #: ``why`` is ``replaced`` (a newer verdict from the same reviewer that answers for
+    #: this head) or ``earlier-head``.
+    notes: tuple[tuple[str, str, str], ...] = ()
 
 
 def _posted_at(item: dict[str, Any]) -> str:
@@ -1413,6 +1454,16 @@ def _reviewer_name(key: str) -> str:
     return f"an unnamed reviewer (verdict {name[:12]})" if kind == "body" else name
 
 
+def _pinned_to_exact_head(item: dict[str, Any], body: str, head_sha: str | None) -> bool:
+    """Whether ``item`` is pinned to ``head_sha`` itself, not a covered ancestor.
+
+    Approvals and rejections on a head the capture exemption carries forward still
+    count (#1203). An insubstantial verdict there is an earlier head (#1590): a
+    note, not a blocking finding. A blank head does not filter.
+    """
+    return _matches_head(item, body, head_sha, covered_heads=())
+
+
 def _review_tally(
     items: list[dict[str, Any]],
     *,
@@ -1432,26 +1483,38 @@ def _review_tally(
       their stance and the head it was given at. A rejection is evidence; dropping it
       silently would let another reviewer's approval outvote it. So a reviewer who
       approved and then requested changes holds the merge.
-    * **It approves**: the reviewer counts when any verdict in their run of approvals
-      since their last non-approving one has substance (:func:`verdict_substance`) —
-      a thin verdict followed by a real one is accepted, because the later comment is
-      the review (#926). A reviewer who requested changes and then approved counts; a
-      thin approval cannot overturn their own substantive rejection.
+    * **It approves**: the reviewer counts only when that latest verdict has substance
+      (:func:`verdict_substance`). A thin verdict followed by a real one is accepted,
+      because the later comment is the review (#926). A real one followed by a thin one
+      is not: only the latest counts (#1590). A reviewer who requested changes and then
+      approved counts; a thin approval cannot overturn their own substantive rejection.
 
-    A verdict pinned to any other head is not read at all: a rejection of an older head
-    is answered by the commits that moved it, and the reviewer's next verdict.
+    An insubstantial verdict **blocks** only when it is that latest verdict among the
+    ones that answer for this head and it is pinned to the current head itself, not
+    merely to a covered ancestor. A later verdict pinned to some other commit does not
+    replace it and does not clear the block. An older insubstantial verdict that a
+    newer one from the same reviewer answering for this head replaces, or one pinned
+    to an earlier head, is a note — reported, not a finding. It does not count toward
+    ``review-verdict-N`` either: substance includes the pull request title, so a
+    verdict that only restates a title containing a path fails on every head (#1590).
+
+    A verdict pinned to any other head is not read for acceptance, rejection, or
+    replacement. It is still read for the note.
     """
     ordered = sorted(enumerate(items), key=lambda pair: (_posted_at(pair[1]), pair[0]))
     by_key: dict[str, list[tuple[dict[str, Any], str]]] = {}
+    all_by_key: dict[str, list[tuple[dict[str, Any], str]]] = {}
     for _, item in ordered:
         if not _is_trusted_source(item, enforced=enforced):
             continue
         body = _body(item)
         if not _is_review_verdict_body(body):
             continue
+        key = _reviewer_key(item, body)
+        all_by_key.setdefault(key, []).append((item, body))
         if not _matches_head(item, body, head_sha, covered_heads):
             continue
-        by_key.setdefault(_reviewer_key(item, body), []).append((item, body))
+        by_key.setdefault(key, []).append((item, body))
     accepted: set[str] = set()
     vendors: dict[str, str | None] = {}
     insubstantial: list[tuple[str, str]] = []
@@ -1462,23 +1525,43 @@ def _review_tally(
         if token not in APPROVING_VERDICTS:
             not_approved.append((key, token, _verdict_head(latest_item, latest_body)))
             continue
-        approvals: list[str] = []
-        for _, body in reversed(verdicts):
-            if not verdict_approves(body):
-                break
-            approvals.append(body)
-        substance = [verdict_substance(body, pr_title=pr_title) for body in approvals]
-        if not any(ok for ok, _ in substance):
-            insubstantial.extend((key, reason) for _, reason in reversed(substance))
+        ok, reason = verdict_substance(latest_body, pr_title=pr_title)
+        if ok:
+            accepted.add(key)
+            vendor = _fields(verdicts[0][1]).get("vendor")
+            vendors[key] = vendor.lower() if vendor else None
             continue
-        accepted.add(key)
-        vendor = _fields(verdicts[0][1]).get("vendor")
-        vendors[key] = vendor.lower() if vendor else None
+        # ``verdicts[-1]`` is already the latest verdict that answers for this head.
+        # It blocks when that verdict is pinned to the current head. A later verdict
+        # on some other commit is not in ``by_key`` and cannot clear it (#1590).
+        if _pinned_to_exact_head(latest_item, latest_body, head_sha):
+            insubstantial.append((key, reason))
+    notes: list[tuple[str, str, str]] = []
+    for key, verdicts in all_by_key.items():
+        answering = by_key.get(key, [])
+        for item, body in verdicts:
+            if not verdict_approves(body):
+                continue
+            ok, reason = verdict_substance(body, pr_title=pr_title)
+            if ok:
+                continue
+            position = next(
+                (index for index, (existing, _) in enumerate(answering) if existing is item),
+                None,
+            )
+            later = position is not None and position < len(answering) - 1
+            pinned = _pinned_to_exact_head(item, body, head_sha)
+            # The latest verdict on the current head is a finding, not a note.
+            if position is not None and not later and pinned:
+                continue
+            why = "replaced" if later else "earlier-head"
+            notes.append((key, reason, why))
     return _ReviewTally(
         accepted=frozenset(accepted),
         vendors=vendors,
         insubstantial=tuple(insubstantial),
         not_approved=tuple(not_approved),
+        notes=tuple(notes),
     )
 
 
@@ -1496,7 +1579,7 @@ def _review_evidence_keys_and_rejections(
     reason* — a verdict silently not counted would surface as "missing
     review-verdict-2", which sends the operator looking for a comment that is
     right there (#926). A reviewer whose standing verdict does not approve is in
-    neither: :func:`_verdict_not_approved_findings` reports them (#1426).
+    neither: :func:`_not_approved_findings` reports them (#1426).
     """
     tally = _review_tally(
         items, head_sha=head_sha, covered_heads=covered_heads, enforced=enforced, pr_title=pr_title
@@ -1510,6 +1593,7 @@ def _review_vendor_provenance(
     head_sha: str | None = None,
     covered_heads: Collection[str] = (),
     enforced: bool = True,
+    pr_title: str = "",
 ) -> dict[str, str | None]:
     """Map each accepted review-verdict reviewer-key to its declared vendor.
 
@@ -1517,31 +1601,30 @@ def _review_vendor_provenance(
     ``None`` when the verdict carries no vendor field. Keys are exactly
     :func:`_review_evidence_keys`, so duplicate reviewer-keys collapse to one
     entry (idempotent re-posts do not inflate the vendor set), and a reviewer
-    whose verdict does not count lends the panel no vendor either (#1426).
+    whose verdict does not count — including one that only restates ``pr_title`` —
+    lends the panel no vendor either (#1426, #1590).
     """
     return dict(
         _review_tally(
-            items, head_sha=head_sha, covered_heads=covered_heads, enforced=enforced
+            items,
+            head_sha=head_sha,
+            covered_heads=covered_heads,
+            enforced=enforced,
+            pr_title=pr_title,
         ).vendors
     )
 
 
-def _verdict_not_approved_findings(
-    items: list[dict[str, Any]],
-    *,
-    head_sha: str | None,
-    covered_heads: Collection[str] = (),
-    enforced: bool,
-) -> list[dict[str, Any]]:
+def _not_approved_findings(tally: _ReviewTally, *, enforced: bool) -> list[dict[str, Any]]:
     """One finding per reviewer whose standing verdict at the head does not approve (#1426).
 
     ``major`` when the gate is enforced, so a rejection **holds** the merge with its
     reviewer and head named — ``review-verdict-not-approved: alice requests changes at
     <head>`` in :func:`refusal_reason` — instead of merely not counting, where another
     reviewer's approval could make up the number. ``minor`` otherwise, mirroring the
-    other content findings.
+    other content findings. ``tally`` is the one :func:`verify` built with the pull
+    request title (#1590).
     """
-    tally = _review_tally(items, head_sha=head_sha, covered_heads=covered_heads, enforced=enforced)
     return [
         {
             "id": VERDICT_NOT_APPROVED_FINDING,
