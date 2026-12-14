@@ -1190,5 +1190,17 @@ class TestTddOrderBlocksTheMerge(unittest.TestCase):
         self.assertEqual(assessment.merge.action, "block")
 
 
+class TestEffectiveBaseBranch(unittest.TestCase):
+    """Which branch a change is diffed against (#1585)."""
+
+    def test_a_pull_request_base_wins_and_a_blank_one_does_not(self):
+        self.assertEqual(ship.effective_base_branch("develop", "ios/auto-sync"), "ios/auto-sync")
+        self.assertEqual(
+            ship.effective_base_branch("develop", "  ios/auto-sync  "), "ios/auto-sync"
+        )
+        for blank in (None, "", "   "):
+            self.assertEqual(ship.effective_base_branch("develop", blank), "develop")
+
+
 if __name__ == "__main__":
     unittest.main()

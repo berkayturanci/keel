@@ -487,6 +487,36 @@ class TestGitHub(unittest.TestCase):
         self.assertIn("--base", argv)
         self.assertIn("feature", argv)
 
+    def test_pr_base_ref_name_reads_baseRefName(self):
+        rec = _Recorder(out="ios/auto-sync\n")
+        self.assertEqual(github.pr_base_ref_name(6054, _run=rec), "ios/auto-sync")
+        self.assertEqual(
+            rec.calls[0],
+            [
+                "gh",
+                "pr",
+                "view",
+                "6054",
+                "--json",
+                "baseRefName",
+                "--jq",
+                ".baseRefName",
+            ],
+        )
+
+    def test_pr_base_ref_name_blank_or_failed_is_none(self):
+        self.assertIsNone(github.pr_base_ref_name(1, _run=_Recorder(out="")))
+        self.assertIsNone(github.pr_base_ref_name(1, _run=_Recorder(out="  \n")))
+        self.assertIsNone(github.pr_base_ref_name(1, _run=_Recorder(code=1, err="no such pr")))
+
+    def test_pr_base_ref_name_pins_the_repository(self):
+        rec = _Recorder(out="main\n")
+        self.assertEqual(github.pr_base_ref_name(6, repo="acme/tmp", _run=rec), "main")
+        self.assertEqual(rec.calls[0][-2:], ["--repo", "acme/tmp"])
+        rec = _Recorder(out="main\n")
+        github.pr_base_ref_name(6, _run=rec)
+        self.assertNotIn("--repo", rec.calls[0])
+
     def test_pr_labels_argv_and_parse(self):
         rec = _Recorder(out="agent:claude\n\nbug\n")
         self.assertEqual(github.pr_labels(7, _run=rec), ["agent:claude", "bug"])

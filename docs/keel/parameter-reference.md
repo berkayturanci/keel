@@ -959,8 +959,9 @@ in gating mode. PR bodies, chat summaries, untrusted comments, and the automated
 fails enforced verification.
 
 **Tier derivation.** In live mode, keel reads the PR changed files and head SHA through
-`gh`, then computes the tier (and thus the default reviewer count and tier-3 jury
-auto-on) from `tier3_globs`/`docs_gate_paths`. With fixtures, the tier comes from
+`gh` — that file list is the pull request's own diff, already against its base — then
+computes the tier (and thus the default reviewer count and tier-3 jury auto-on) from
+`tier3_globs`/`docs_gate_paths`. With fixtures, the tier comes from
 `--changed-file` paths (no files ⇒ tier unresolved ⇒ default 2 reviewers).
 
 **`--deferral`** marks an item `ok` despite being absent and records it in the contract
@@ -1842,7 +1843,9 @@ keel ship <project.yaml> [--root DIR] [--pr N] [--hotfix] [--dry-run] [--live]
 
 ### Details
 
-**Decision pipeline.** Changed files vs `base_branch` → tier
+**Decision pipeline.** Changed files versus the pull request's base — the project's
+`base_branch` when there is no `--pr`, or the lookup of that pull request's base
+fails or is empty (#1585) — → tier
 (`classify.tier_for_files`: any `tier3_globs` match ⇒ TIER-3 — except a
 `.github/workflows/*.yml`/`*.yaml` file whose patch changes nothing privileged, which is
 judged by its diff and does not raise the tier ([`tier3_globs`](configuration.md#tier3_globs),

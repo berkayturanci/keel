@@ -2,6 +2,7 @@
 
 import atexit
 import contextlib
+import dataclasses
 import errno
 import io
 import itertools
@@ -179,7 +180,7 @@ def setUpModule():
     through their injection seams.
     """
     global _NO_REAL_JURY, _NO_GH_AUTH_PROBE, _NO_REAL_PROVIDER_PROBE, _NO_REAL_JURY_RUNNER
-    global _NO_REAL_PR_LABELS
+    global _NO_REAL_PR_LABELS, _NO_REAL_PR_BASE
     _NO_REAL_JURY = patch("keel.jury.available", return_value=False)
     _NO_REAL_JURY.start()
     _NO_GH_AUTH_PROBE = patch("keel.runtime.detect", _detect_without_probing_gh)
@@ -195,13 +196,17 @@ def setUpModule():
     # subject, and it failed on CI while passing on a workstation.
     _NO_REAL_JURY_RUNNER = patch("keel.providerprobe.probe_jury_runner", lambda **_kw: _RUNNER)
     _NO_REAL_JURY_RUNNER.start()
-    # `ship --pr N` reads the PR's labels (#1504). `None` is "gh could not be asked" — what
-    # a hermetic runner reports — so no test here reaches the real GitHub by accident.
+    # `ship --pr N` reads the PR's labels (#1504) and, with `review` / `merge` /
+    # `finish`, its base branch (#1585). `None` is "gh could not be asked" — what a
+    # hermetic runner reports — so no test here reaches the real GitHub by accident.
     _NO_REAL_PR_LABELS = patch("keel.github.pr_labels", lambda *_a, **_kw: None)
     _NO_REAL_PR_LABELS.start()
+    _NO_REAL_PR_BASE = patch("keel.github.pr_base_ref_name", lambda *_a, **_kw: None)
+    _NO_REAL_PR_BASE.start()
 
 
 def tearDownModule():
+    _NO_REAL_PR_BASE.stop()
     _NO_REAL_PR_LABELS.stop()
     _NO_REAL_JURY_RUNNER.stop()
     _NO_REAL_PROVIDER_PROBE.stop()
@@ -20103,6 +20108,248 @@ class TestMergeStateReason(unittest.TestCase):
         self.assertEqual(payload["reason_code"], "checks-pending")
         self.assertEqual(payload["ci"]["pending_checks"], ["test"])
         self.assertEqual(payload["ci"]["failing_checks"], [])
+
+
+class TestPullRequestBase(unittest.TestCase):
+    """A stacked pull request is diffed against its own base, not ``base_branch`` (#1585).
+
+    Modelled on a pull request whose base is ``ios/auto-sync`` while the project
+    base is ``develop``. The stack adds files that match a tier-3 glob and a
+    declared workflow; the pull request itself changes 33 files that match neither.
+    Diffing ``develop`` sees both sets (tier 3, the workflow missing). Diffing the
+    pull request's base sees 33 files (tier 2, the workflow not expected).
+    """
+
+    PR_COUNT = 33
+    STACK_COUNT = 8
+
+    def _git(self, root: str, *args: str) -> None:
+        subprocess.run(["git", "-C", root, *args], check=True, capture_output=True, text=True)
+
+    def _repo(self) -> tuple[str, str]:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = tmp.name
+        self._git(root, "init", "-b", "develop")
+        self._git(root, "config", "user.email", "test@example.com")
+        self._git(root, "config", "user.name", "Test User")
+        self._git(root, "config", "commit.gpgsign", "false")
+        readme = Path(root) / "README.md"
+        readme.write_text("base\n", encoding="utf-8")
+        self._git(root, "add", "README.md")
+        self._git(root, "commit", "-m", "develop")
+        self._git(root, "checkout", "-b", "ios/auto-sync")
+        web = Path(root) / "web"
+        web.mkdir()
+        for i in range(self.STACK_COUNT):
+            (web / f"w{i}.py").write_text("stack\n", encoding="utf-8")
+        self._git(root, "add", "web")
+        self._git(root, "commit", "-m", "stack")
+        self._git(root, "checkout", "-b", "feature/stacked")
+        ios = Path(root) / "ios"
+        ios.mkdir()
+        for i in range(self.PR_COUNT):
+            (ios / f"f{i}.swift").write_text("change\n", encoding="utf-8")
+        self._git(root, "add", "ios")
+        self._git(root, "commit", "-m", "pr")
+        config = Path(root) / "project.yaml"
+        config.write_text(
+            "extends: keel\ncore_version: '^0.1'\nbase_branch: develop\n"
+            "owner: acme\nrepo: tmp\ngates: [build]\nknobs:\n  build_gate_cmd: 'true'\n"
+            "  tier3_globs: ['web/**']\n  ci_workflows:\n"
+            "    'Web CI': 'web/**'\n",
+            encoding="utf-8",
+        )
+        develop = git.changed_files("refs/heads/develop", "HEAD", cwd=root) or []
+        stacked = git.changed_files("refs/heads/ios/auto-sync", "HEAD", cwd=root) or []
+        self.assertEqual(len(stacked), self.PR_COUNT)
+        self.assertEqual(len(develop), self.PR_COUNT + self.STACK_COUNT)
+        return root, str(config)
+
+    def test_the_helper_keeps_the_config_object_until_the_base_actually_changes(self):
+        root, path = self._repo()
+        config = cli.cfg.load_config(path)
+        self.assertIs(cli._effective_base_config(config, None, root), config)
+        with patch("keel.github.pr_base_ref_name", return_value=None) as looked:
+            self.assertIs(cli._effective_base_config(config, 6054, root), config)
+        looked.assert_called_once_with(6054, repo="acme/tmp", cwd=root)
+        no_owner = dataclasses.replace(config, owner="")
+        with patch("keel.github.pr_base_ref_name", return_value=None) as looked:
+            cli._effective_base_config(no_owner, 6054, root)
+        looked.assert_called_once_with(6054, repo=None, cwd=root)
+        for same in ("", "develop", "  develop  "):
+            with patch("keel.github.pr_base_ref_name", return_value=same):
+                self.assertIs(cli._effective_base_config(config, 6054, root), config)
+        with patch("keel.github.pr_base_ref_name", return_value="ios/auto-sync"):
+            replaced = cli._effective_base_config(config, 6054, root)
+        self.assertEqual(replaced.base_branch, "ios/auto-sync")
+        self.assertEqual(config.base_branch, "develop")
+
+    def test_capture_land_and_evidence_verify_resolve_the_pull_request_base(self):
+        # The lesson sink expands ``{base_branch}``: the writer (ship), the lander and
+        # the readers (merge, evidence-verify) must expand it against one base (#1585).
+        root, path = self._repo()
+        for argv in (
+            ["capture-land", path, "--root", root, "--pr", "6054"],
+            ["evidence-verify", path, "--root", root, "--pr", "6054"],
+        ):
+            with patch("keel.cli._effective_base_config", side_effect=RuntimeError("seen")) as h:
+                with self.assertRaises(RuntimeError):
+                    run(argv)
+            self.assertEqual(h.call_args.args[1:], (6054, root), argv[0])
+
+    def test_ship_review_and_run_gates_use_the_pull_request_base(self):
+        root, path = self._repo()
+        reviews = Path(root) / "reviews.json"
+        reviews.write_text(
+            json.dumps(
+                [
+                    {"reviewer": "A", "verdict": "LGTM"},
+                    {"reviewer": "B", "verdict": "LGTM"},
+                    {"reviewer": "C", "verdict": "LGTM"},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        # No pull request: the configured base, and the whole stack.
+        rc, out, _ = run(["ship", path, "--root", root])
+        self.assertEqual(rc, 0)
+        self.assertIn("(base develop)", out)
+        self.assertIn(f"changed files : {self.PR_COUNT + self.STACK_COUNT}", out)
+        self.assertIn("TIER-3", out)
+        self.assertNotIn("declared, never ran", out)
+
+        ci = (
+            patch("keel.cli.runtime.detect", return_value=_merge_capability_report()),
+            patch("keel.github.ci_conclusion", return_value="SUCCESS"),
+            patch("keel.github.ci_check_names", return_value=["iOS CI"]),
+            patch("keel.github.ci_workflow_names", return_value=["iOS CI"]),
+        )
+        ship_pr = ["ship", path, "--root", root, "--pr", "6054"]
+        with ci[0], ci[1], ci[2], ci[3]:
+            # Lookup failed: same answer as no pull request, and the declared
+            # workflow is missing because the stack's files match its glob.
+            rc, out, err = run(ship_pr)
+            self.assertEqual(rc, 1, err)
+            self.assertIn("(base develop)", out)
+            self.assertIn(f"changed files : {self.PR_COUNT + self.STACK_COUNT}", out)
+            self.assertIn("TIER-3", out)
+            self.assertIn("Web CI", out)
+            self.assertIn("declared, never ran", out)
+
+            with patch("keel.github.pr_base_ref_name", return_value="ios/auto-sync"):
+                rc, out, err = run(ship_pr)
+                self.assertEqual(rc, 0, err + out)
+                self.assertIn("(base ios/auto-sync)", out)
+                self.assertIn(f"changed files : {self.PR_COUNT}", out)
+                self.assertNotIn(f"changed files : {self.PR_COUNT + self.STACK_COUNT}", out)
+                self.assertIn("TIER-2", out)
+                self.assertNotIn("TIER-3", out)
+                self.assertNotIn("declared, never ran", out)
+
+                review = [
+                    "review",
+                    path,
+                    "--root",
+                    root,
+                    "--pr",
+                    "6054",
+                    "--reviews",
+                    str(reviews),
+                    "--head-sha",
+                    "abc",
+                    "--dry-run",
+                ]
+                rc, out, err = run(review)
+                self.assertEqual(rc, 0, err)
+                self.assertIn("(base ios/auto-sync)", out)
+
+        # The module stub answers the lookup with nothing, so review falls back
+        # to ``develop``.
+        with patch("keel.cli.runtime.detect", return_value=_merge_capability_report()):
+            rc, out, err = run(review)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("(base develop)", out)
+
+        seen: list[str] = []
+        real_diff = git.diff
+
+        def spy(base, head, cwd=None, _run=None):
+            seen.append(base)
+            return real_diff(base, head, cwd=cwd, _run=_run)
+
+        with patch("keel.git.diff", side_effect=spy):
+            rc, _, err = run(["run-gates", path, "--root", root])
+            self.assertEqual(rc, 0, err)
+            self.assertTrue(seen)
+            self.assertTrue(all("develop" in base and "ios/auto-sync" not in base for base in seen))
+            seen.clear()
+            with patch("keel.github.pr_base_ref_name", return_value="ios/auto-sync"):
+                rc, _, err = run(["run-gates", path, "--root", root, "--pull-request", "6054"])
+            self.assertEqual(rc, 0, err)
+            self.assertTrue(seen)
+            self.assertTrue(all("ios/auto-sync" in base for base in seen))
+
+    def test_merge_and_finish_name_the_pull_request_base(self):
+        root, path = self._repo()
+        with (
+            patch("keel.cli.runtime.detect", return_value=_merge_capability_report()),
+            patch("keel.github.pr_base_ref_name", return_value="ios/auto-sync"),
+            patch(
+                "keel.cli.github.pr_merge_snapshot",
+                return_value=_json_result(
+                    {
+                        "mergeStateStatus": "DIRTY",
+                        "statusCheckRollup": [{"conclusion": "SUCCESS"}],
+                    }
+                ),
+            ),
+        ):
+            rc, out, err = run(
+                [
+                    "merge",
+                    path,
+                    "--root",
+                    root,
+                    "--pr",
+                    "6054",
+                    "--approve-scope",
+                    "filesystem,git,github",
+                    "--operator",
+                    "t",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 1, err)
+        reason = json.loads(out)["reason"]
+        self.assertIn("ios/auto-sync", reason)
+        self.assertNotIn("develop", reason)
+
+        bases: list[str] = []
+        real_summary = cli._finish_ci_summary
+
+        def spy(ci, base, pr):
+            bases.append(base)
+            return real_summary(ci, base, pr)
+
+        def snapshot(_args):
+            return (
+                "gh",
+                {
+                    "ci": {"state": "pass", "failing_checks": [], "pending_checks": []},
+                    "head_sha": "abc",
+                    "branch": "feature/stacked",
+                },
+            )
+
+        with (
+            patch("keel.github.pr_base_ref_name", return_value="ios/auto-sync"),
+            patch("keel.cli._finish_ci_summary", side_effect=spy),
+            patch("keel.cli._merge_snapshot_over_best_transport", side_effect=snapshot),
+            patch("keel.cli._finish_invoke", return_value={"exit_code": 0, "stderr": ""}),
+        ):
+            run(["finish", path, "--root", root, "--pr", "6054", "--issue", "1"])
+        self.assertEqual(bases, ["ios/auto-sync"])
 
 
 if __name__ == "__main__":

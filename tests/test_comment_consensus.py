@@ -790,6 +790,7 @@ class TheJuryGate(unittest.TestCase):
                     "keel.cli.github.pr_labels",
                     return_value=["agent:claude", "model:opus-4"],
                 ),
+                mock.patch("keel.cli.github.pr_base_ref_name", return_value=None),
                 mock.patch("keel.cli._gh_json_list", side_effect=gh_list),
                 mock.patch(
                     "keel.cli._gh_json",

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import importlib.util
 import io as stdio
 import json
@@ -778,6 +779,7 @@ def _cmd_run_gates(args: argparse.Namespace) -> int:
     except cfg.ConfigError as exc:
         print(str(exc), file=sys.stderr)
         return 1
+    config = _effective_base_config(config, getattr(args, "pull_request", None), args.root)
 
     loaded, problems = load_extensions(config, args.root, strict=False)
     for prob in problems:
@@ -1276,6 +1278,7 @@ def _cmd_merge(args: argparse.Namespace) -> int:
     except cfg.ConfigError as exc:
         print(str(exc), file=sys.stderr)
         return 1
+    config = _effective_base_config(config, args.pr, args.root)
 
     loaded, problems = load_extensions(config, args.root, strict=False)
     for prob in problems:
@@ -1778,6 +1781,27 @@ def _review_assignment(
     )
 
 
+def _effective_base_config(
+    config: cfg.ProjectConfig, pr: int | None, root: str
+) -> cfg.ProjectConfig:
+    """``config`` with ``base_branch`` set from the pull request, when it has one (#1585).
+
+    Called once, immediately after :func:`keel.config.load_config`, so every later
+    read — :func:`_ship_base_ref`, the printed ``(base …)`` line, the CI summary,
+    the ledger — names the same branch. The project value stays when there is no
+    pull request, the lookup fails, or the name is empty or already that value.
+    """
+    if pr is None:
+        return config
+    repo = f"{config.owner}/{config.repo}" if config.owner and config.repo else None
+    resolved = ship.effective_base_branch(
+        config.base_branch, github.pr_base_ref_name(pr, repo=repo, cwd=root)
+    )
+    if resolved == config.base_branch:
+        return config
+    return dataclasses.replace(config, base_branch=resolved)
+
+
 def _remote_base_ref(base_branch: str) -> str:
     """The remote-tracking name for the base branch — the one spelling of it.
 
@@ -1868,6 +1892,7 @@ def _cmd_ship(args: argparse.Namespace) -> int:
     except cfg.ConfigError as exc:
         print(str(exc), file=sys.stderr)
         return 1
+    config = _effective_base_config(config, args.pr, args.root)
 
     if wizardrun.run_option_wizard(args, config, command=command) != 0:
         return 1
@@ -3015,6 +3040,7 @@ def _cmd_capture_land(args: argparse.Namespace) -> int:
     except cfg.ConfigError as exc:
         print(str(exc), file=sys.stderr)
         return 1
+    config = _effective_base_config(config, args.pr, args.root)
 
     refusal = _land_write_refusal(args) if args.write else None
     if refusal is not None:
@@ -4327,6 +4353,7 @@ def _cmd_review(args: argparse.Namespace) -> int:
     except cfg.ConfigError as exc:
         print(str(exc), file=sys.stderr)
         return 1
+    config = _effective_base_config(config, args.pr, args.root)
 
     report = runtime.detect(args.root)
     evaluation = runtime.evaluate(runtime.CapabilityRequirement(required=("gh", "gh-auth")), report)
@@ -4510,7 +4537,7 @@ def _cmd_review(args: argparse.Namespace) -> int:
         print(json.dumps(result_payload, indent=2, sort_keys=True))
     else:
         mode = "dry-run" if dry_run else "live"
-        print(f"keel review — {mode}  PR #{args.pr}")
+        print(f"keel review — {mode}  PR #{args.pr}  (base {config.base_branch})")
         print(f"  tier          : {tier if tier is not None else 'unresolved'}")
         print(f"  required      : {required_count}")
         jury_line = review_contract["jury"]
@@ -4879,6 +4906,7 @@ def _cmd_evidence_verify(args: argparse.Namespace) -> int:
     except cfg.ConfigError as exc:
         print(str(exc), file=sys.stderr)
         return 1
+    config = _effective_base_config(config, args.pr, args.root)
 
     try:
         artifacts = _load_evidence_artifacts(args, config)
@@ -9675,6 +9703,7 @@ def _cmd_finish(args: argparse.Namespace) -> int:
     except cfg.ConfigError as exc:
         print(str(exc), file=sys.stderr)
         return 1
+    config = _effective_base_config(config, args.pr, args.root)
     results: list[dict[str, object]] = []
     doc: dict[str, object] = {
         "schema_version": finish.SCHEMA_VERSION,
