@@ -1793,9 +1793,7 @@ def _effective_base_config(
     """
     if pr is None:
         return config
-    resolved = ship.effective_base_branch(
-        config.base_branch, github.pr_base_ref_name(pr, cwd=root)
-    )
+    resolved = ship.effective_base_branch(config.base_branch, github.pr_base_ref_name(pr, cwd=root))
     if resolved == config.base_branch:
         return config
     return dataclasses.replace(config, base_branch=resolved)
@@ -6556,17 +6554,6 @@ def _load_evidence_artifacts(
         )
     )
     if args.dry_run:
-        if not changed_files:
-            # No fixture paths: the same diff ``ship`` reads, against the base
-            # :func:`_effective_base_config` already installed. Live review keeps
-            # GitHub's ``pulls/{n}/files`` list, which is that pull request's own
-            # diff. An unreadable ref stays an empty list and the tier stays
-            # unresolved (#1585).
-            read = git.changed_files(
-                _ship_base_ref(config.base_branch, args.root), "HEAD", cwd=args.root
-            )
-            if read is not None:
-                changed_files = read
         return {
             "pr_body": pr_body,
             "pr_title": pr_title,

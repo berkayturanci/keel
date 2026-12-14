@@ -20245,16 +20245,13 @@ class TestPullRequestBase(unittest.TestCase):
                 rc, out, err = run(review)
                 self.assertEqual(rc, 0, err)
                 self.assertIn("(base ios/auto-sync)", out)
-                self.assertIn("tier          : 2", out)
-                self.assertNotIn("tier          : 3", out)
 
         # The module stub answers the lookup with nothing, so review falls back
-        # to ``develop`` and the stack's files raise the tier.
+        # to ``develop``.
         with patch("keel.cli.runtime.detect", return_value=_merge_capability_report()):
             rc, out, err = run(review)
         self.assertEqual(rc, 0, err)
         self.assertIn("(base develop)", out)
-        self.assertIn("tier          : 3", out)
 
         seen: list[str] = []
         real_diff = git.diff
@@ -20267,14 +20264,10 @@ class TestPullRequestBase(unittest.TestCase):
             rc, _, err = run(["run-gates", path, "--root", root])
             self.assertEqual(rc, 0, err)
             self.assertTrue(seen)
-            self.assertTrue(
-                all("develop" in base and "ios/auto-sync" not in base for base in seen)
-            )
+            self.assertTrue(all("develop" in base and "ios/auto-sync" not in base for base in seen))
             seen.clear()
             with patch("keel.github.pr_base_ref_name", return_value="ios/auto-sync"):
-                rc, _, err = run(
-                    ["run-gates", path, "--root", root, "--pull-request", "6054"]
-                )
+                rc, _, err = run(["run-gates", path, "--root", root, "--pull-request", "6054"])
             self.assertEqual(rc, 0, err)
             self.assertTrue(seen)
             self.assertTrue(all("ios/auto-sync" in base for base in seen))

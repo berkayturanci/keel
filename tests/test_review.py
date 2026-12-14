@@ -44,10 +44,6 @@ def setUpModule():
         [
             patch("keel.providerprobe.collect", lambda *_a, **_kw: dict(_STAFFED_PANEL_REPORT)),
             patch("keel.providerprobe.probe_jury_runner", lambda **_kw: _STAFFED_RUNNER),
-            # `keel review --pr` reads the pull request's base (#1585). `None` keeps
-            # `base_branch`, which is what these fixtures were written against, and
-            # keeps the suite off a live `gh`.
-            patch("keel.github.pr_base_ref_name", lambda *_a, **_kw: None),
         ]
     )
     for entry in _NO_REAL_PROVIDER_PROBE:
@@ -882,18 +878,11 @@ class TestReviewCli(unittest.TestCase):
 
     def test_dry_run_human_output(self):
         reviews = _write(_two_reviews())
-        # A root with no `develop` ref: an unreadable base leaves the tier unresolved.
-        # Against this checkout, a local `develop` would classify the real diff (#1585).
-        with (
-            tempfile.TemporaryDirectory() as root,
-            patch("keel.cli.runtime.detect", return_value=_capable_report()),
-        ):
+        with patch("keel.cli.runtime.detect", return_value=_capable_report()):
             rc, out, _ = run(
                 [
                     "review",
                     ANDROID,
-                    "--root",
-                    root,
                     "--pr",
                     "42",
                     "--reviews",

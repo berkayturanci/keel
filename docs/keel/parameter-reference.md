@@ -961,10 +961,8 @@ fails enforced verification.
 **Tier derivation.** In live mode, keel reads the PR changed files and head SHA through
 `gh` — that file list is the pull request's own diff, already against its base — then
 computes the tier (and thus the default reviewer count and tier-3 jury auto-on) from
-`tier3_globs`/`docs_gate_paths`. With `--changed-file`, the tier comes from those
-paths. With neither a live fetch nor `--changed-file`, the tier is read from the same
-git diff `ship` uses (the pull request's base, or `base_branch` when that base cannot
-be read). An unreadable diff leaves the tier unresolved (default 2 reviewers).
+`tier3_globs`/`docs_gate_paths`. With fixtures, the tier comes from
+`--changed-file` paths (no files ⇒ tier unresolved ⇒ default 2 reviewers).
 
 **`--deferral`** marks an item `ok` despite being absent and records it in the contract
 (`deferrals`). It is the machine half of an explicit operator deferral (the public half
