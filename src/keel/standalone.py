@@ -224,7 +224,17 @@ def cmd_standalone(args: argparse.Namespace) -> int:
     )
     if not consent_ok:
         if args.json:
-            print(json.dumps({"contract": contract, "result": result}, indent=2, sort_keys=True))
+            print(
+                json.dumps(
+                    {
+                        "contract": contract,
+                        "error": consent.missing_consent_reason(contract["operator_consent"]),
+                        "result": result,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
         else:
             print(consent_message, file=sys.stderr)
         return 1
@@ -232,15 +242,17 @@ def cmd_standalone(args: argparse.Namespace) -> int:
     is_live_implement = command == "implement" and getattr(args, "live", False)
     if is_live_implement and _issue_context_provided(args):
         if intake_record and not intake_record["can_mutate_code"]:
+            message = f"issue intake: {intake_record['status']} — {intake_record['reason']}"
             if args.json:
                 print(
-                    json.dumps({"contract": contract, "result": result}, indent=2, sort_keys=True)
+                    json.dumps(
+                        {"contract": contract, "error": message, "result": result},
+                        indent=2,
+                        sort_keys=True,
+                    )
                 )
             else:
-                print(
-                    f"issue intake: {intake_record['status']} — {intake_record['reason']}",
-                    file=sys.stderr,
-                )
+                print(message, file=sys.stderr)
                 for question in intake_record["questions"]:
                     print(f"  question: {question}", file=sys.stderr)
             return 1

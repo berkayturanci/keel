@@ -1091,14 +1091,25 @@ class TestFinishAgainstTheRealHandlers(FinishCase):
         self.snapshots = [_ci("pass")]
         with self._real_ship_context(pr_labels=["keel:ship"], merge_pr_ok=False):
             rc, doc, _ = self.finish("--approve-scope", "filesystem,git,github", "--operator", "t")
-            rc_human, out_human, _ = self.finish(
+            rc_human, out_human, err_human = self.finish(
                 "--approve-scope", "filesystem,git,github", "--operator", "t", json_out=False
             )
 
+        expected_report = cli._attribution_report(
+            cli.evidence.early_attribution_check(["keel:ship"], pr=7), pr=7
+        )
+        expected_reason = f"keel ship refused (exit 1): {expected_report}"
         self.assertEqual(rc, 1)
         self.assertEqual((doc["status"], doc["stopped_at"]), ("fail", "ship"))
+        self.assertEqual([s["name"] for s in doc["steps"]], ["ci", "window", "ship"])
         ship_step = next(s for s in doc["steps"] if s["name"] == "ship")
+        self.assertNotIn("result", ship_step["output"])
+        self.assertEqual(ship_step["output"]["error"], expected_report)
+        self.assertEqual(ship_step["reason"], expected_reason)
+        self.assertEqual(doc["reason"], expected_reason)
         reason_line = next(line for line in out_human.splitlines() if "reason :" in line)
+        self.assertEqual(reason_line.strip(), f"reason : {expected_reason}")
+        self.assertIn(expected_report, err_human)
         for text in (ship_step["reason"], doc["reason"], reason_line):
             self.assertIn("PR #7 attribution:", text)
             self.assertIn("agent:<vendor>", text)
@@ -1250,6 +1261,33 @@ class TestFinishInvoke(unittest.TestCase):
             got = cli._finish_invoke(["ship", "p"], capture=False)
         self.assertEqual(got, {"exit_code": 1, "stderr": "operator consent required"})
         self.assertIn("operator consent required", err.getvalue())
+
+    def test_uncaptured_catches_systemexit_and_writes_back_stderr(self):
+        for raised, expected, msg in (
+            (SystemExit(2), 2, "usage: keel merge: error: bad flag"),
+            (SystemExit("usage"), 1, "usage error"),
+        ):
+
+            def fake(argv, _raised=raised, _msg=msg):
+                print(_msg, file=sys.stderr)
+                raise _raised
+
+            err = io.StringIO()
+            with mock.patch("keel.cli.main", side_effect=fake), contextlib.redirect_stderr(err):
+                got = cli._finish_invoke(["merge", "p"], capture=False)
+            self.assertEqual(got, {"exit_code": expected, "stderr": msg})
+            self.assertIn(msg, err.getvalue())
+
+    def test_uncaptured_writes_back_stderr_on_unexpected_exception(self):
+        def fake(argv):
+            print("partial diagnostic", file=sys.stderr)
+            raise RuntimeError("boom")
+
+        err = io.StringIO()
+        with mock.patch("keel.cli.main", side_effect=fake), contextlib.redirect_stderr(err):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                cli._finish_invoke(["merge", "p"], capture=False)
+        self.assertIn("partial diagnostic", err.getvalue())
 
     def test_captured_json_output_is_embedded_and_json_is_requested(self):
         def fake(argv):

@@ -23,6 +23,7 @@ from keel import (
     artifacts,
     capture,
     cli,
+    consent,
     evidence,
     gates,
     git,
@@ -12459,9 +12460,13 @@ class TestStandaloneCommands(unittest.TestCase):
             )
         self.assertEqual(rc, 1)
         data = json.loads(out)
-        self.assertEqual(data["contract"]["operator_consent"]["status"], "missing")
-        self.assertIn("filesystem", data["contract"]["operator_consent"]["missing_scope"])
+        op_consent = data["contract"]["operator_consent"]
+        self.assertEqual(op_consent["status"], "missing")
+        self.assertIn("filesystem", op_consent["missing_scope"])
         self.assertIn("result", data)
+        self.assertEqual(data.get("error"), consent.missing_consent_reason(op_consent))
+        self.assertIn("filesystem", data["error"])
+        self.assertIn("--approve-scope", data["error"])
 
     def test_implement_live_accepts_consent(self):
         import tempfile
@@ -12512,7 +12517,13 @@ class TestStandaloneCommands(unittest.TestCase):
             )
         self.assertEqual(rc, 1)
         data = json.loads(out)
-        self.assertEqual(data["contract"]["issue_intake"]["status"], "needs-input")
+        intake = data["contract"]["issue_intake"]
+        self.assertEqual(intake["status"], "needs-input")
+        self.assertIs(intake.get("blocking"), True)
+        self.assertEqual(intake.get("enforcement"), "enforced")
+        self.assertEqual(
+            data.get("error"), f"issue intake: {intake['status']} — {intake['reason']}"
+        )
         self.assertIn("result", data)
 
     def test_implement_live_json_allows_ready_issue(self):

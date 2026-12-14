@@ -9490,11 +9490,17 @@ def _finish_invoke(argv: list[str], *, capture: bool) -> dict[str, object]:
     finish document stays one JSON object; otherwise it prints as it would on its own."""
     if not capture:
         err = stdio.StringIO()
-        with contextlib.redirect_stderr(err):
-            code = main(argv)
-        err_text = err.getvalue()
+        try:
+            with contextlib.redirect_stderr(err):
+                try:
+                    code = main(argv)
+                except SystemExit as exc:  # argparse refusing a flag must not escape as exit 2
+                    code = exc.code if isinstance(exc.code, int) else 1
+        finally:
+            err_text = err.getvalue()
+            if err_text:
+                sys.stderr.write(err_text)
         if err_text.strip():
-            sys.stderr.write(err_text)
             return {"exit_code": code, "stderr": err_text.strip()}
         return {"exit_code": code}
     out, err = stdio.StringIO(), stdio.StringIO()
