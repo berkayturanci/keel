@@ -22,7 +22,7 @@ import shutil
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -153,6 +153,8 @@ def _gate_runner(
     root: str,
     diff_text: str,
     *,
+    command_cwd: str | None = None,
+    command_env: dict[str, str] | None = None,
     jury_mode: str = "gating",
     timeout: int = DEFAULT_GATE_TIMEOUT_S,
     run_jury: bool = True,
@@ -184,7 +186,11 @@ def _gate_runner(
     gate run (#1165) must not dispatch a cross-vendor panel on every iteration, and a
     seat nobody staffed is never recorded as a pass.
     """
-    commands = command_gate_runner(root, timeout=timeout)
+    commands = command_gate_runner(
+        root if command_cwd is None else command_cwd,
+        timeout=timeout,
+        env=command_env,
+    )
 
     def run(spec: GateSpec):
         # Same shape the jury takes below, and the same reason: a gate this run is not
@@ -1934,6 +1940,45 @@ def _resolve_ship_diff_refs(
     )
 
 
+@contextlib.contextmanager
+def _ship_gate_cwd(
+    root: str, diff_head: str
+) -> Iterator[tuple[str | None, dict[str, str] | None, str | None]]:
+    """Working directory and env for command gates during ``keel ship`` (#1589).
+
+    When ``diff_head`` is a resolved commit that differs from the checkout's ``HEAD``,
+    checks it out into a temporary detached worktree and removes it on exit so command
+    gates run on the PR head tree rather than the operator's checkout. If the worktree
+    cannot be created, yields ``(None, None, refusal)`` so ``_cmd_ship`` refuses before
+    running any gate. When ``diff_head`` is ``"HEAD"`` or already matches the checkout's
+    ``HEAD``, yields ``(root, None, None)`` with no worktree.
+    """
+    if diff_head == "HEAD":
+        yield root, None, None
+        return
+    checkout_head = git.rev_parse("HEAD", cwd=root)
+    if checkout_head == diff_head:
+        yield root, None, None
+        return
+    with tempfile.TemporaryDirectory(prefix="keel-ship-gates-", ignore_cleanup_errors=True) as d:
+        scratch, hooks = os.path.join(d, "worktree"), os.path.join(d, "hooks")
+        os.mkdir(hooks)
+        added = git.worktree_add_detached(scratch, diff_head, hooks_path=hooks, cwd=root)
+        if not added.ok:
+            where = checkout_head if checkout_head is not None else "unknown HEAD"
+            yield (
+                None,
+                None,
+                f"checkout is at {where}, PR head is {diff_head}; "
+                f"run from a worktree at {diff_head}",
+            )
+            return
+        try:
+            yield scratch, git.scratch_env(), None
+        finally:
+            git.worktree_remove(scratch, cwd=root)
+
+
 def _ship_rerecord_command(
     args: argparse.Namespace,
     *,
@@ -2250,30 +2295,45 @@ def _cmd_ship(args: argparse.Namespace) -> int:
         review_contract=review_contract,
         head_sha=resolved_head_sha,
     )
-    outcomes, tdd_result = _run_planned_gates(
-        specs,
-        _gate_runner(
-            args.root,
-            diff_text,
-            jury_mode=review_contract["jury"]["mode"],
-            timeout=config.knobs.gate_timeout_s,
-            posted_panel=posted[1] if posted is not None else None,
-            head_sha=jury_head_sha,
-            base_facts=(
-                _pr_base_facts(
-                    config,
-                    args.pr if args.pr is not None else args.ledger_pr,
-                    root=args.root,
-                    transport=transport,
+    with _ship_gate_cwd(args.root, diff_head) as (gate_cwd, gate_env, worktree_refusal):
+        if worktree_refusal is not None:
+            if args.json:
+                print(
+                    json.dumps(
+                        {"contract": contract, "error": worktree_refusal},
+                        indent=2,
+                        sort_keys=True,
+                    )
                 )
-                if has_jury_gate and posted is None
-                else None
+            else:
+                print(worktree_refusal, file=sys.stderr)
+            return 1
+        outcomes, tdd_result = _run_planned_gates(
+            specs,
+            _gate_runner(
+                args.root,
+                diff_text,
+                command_cwd=gate_cwd,
+                command_env=gate_env,
+                jury_mode=review_contract["jury"]["mode"],
+                timeout=config.knobs.gate_timeout_s,
+                posted_panel=posted[1] if posted is not None else None,
+                head_sha=jury_head_sha,
+                base_facts=(
+                    _pr_base_facts(
+                        config,
+                        args.pr if args.pr is not None else args.ledger_pr,
+                        root=args.root,
+                        transport=transport,
+                    )
+                    if has_jury_gate and posted is None
+                    else None
+                ),
             ),
-        ),
-        config=config,
-        root=args.root,
-        head_ref=diff_head,
-    )
+            config=config,
+            root=args.root,
+            head_ref=diff_head,
+        )
     outcomes = gates.mark_jury_reused(outcomes, posted[0] if posted is not None else None)
     recorded_results = dict(getattr(args, "gate_result", None) or ())
     planned = {spec.id for spec in specs}
