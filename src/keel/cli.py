@@ -225,6 +225,7 @@ def _tdd_order_outcome(
     root: str,
     *,
     gates_green: bool,
+    head_ref: str = "HEAD",
 ) -> tuple[GateOutcome, tdd.OrderResult]:
     """Evaluate the pure ``tdd-order`` gate: git through the seam, the decision in core.
 
@@ -244,7 +245,7 @@ def _tdd_order_outcome(
     """
     result = tdd.check_order(
         tdd.parse_commits(
-            git.commit_log(_ship_base_ref(config.base_branch, root), "HEAD", cwd=root)
+            git.commit_log(_ship_base_ref(config.base_branch, root), head_ref, cwd=root)
         ),
         test_globs=tdd.test_globs(config.policy_pack),
         gates_green=gates_green,
@@ -367,6 +368,7 @@ def _run_planned_gates(
     config: cfg.ProjectConfig,
     root: str,
     phases: frozenset[str] | None = None,
+    head_ref: str = "HEAD",
 ) -> tuple[list[GateOutcome], tdd.OrderResult | None]:
     """Run the planned gates, evaluating the deferred ``tdd-order`` gate last.
 
@@ -401,6 +403,7 @@ def _run_planned_gates(
         # test-first history beside `FAIL gates` certified `tdd-order` green (#1368 review).
         judged.append(empty)
     green = not fnd.summarize(gates.collect_findings(judged)).blocked
+    head_kw = {"head_ref": head_ref} if head_ref != "HEAD" else {}
     result = None
     for spec in later:
         # The deferred gates are evaluated here rather than through the runner, so the
@@ -415,9 +418,9 @@ def _run_planned_gates(
             verdict = revertcheck.cannot_judge(revertcheck.PLANNED_ALONE)
             outcomes.append(_revert_check_gate_outcome(spec, verdict))
         elif spec.id == revertcheck.GATE_ID:
-            outcomes.append(_revert_check_outcome(spec, config, root, gates_green=green))
+            outcomes.append(_revert_check_outcome(spec, config, root, gates_green=green, **head_kw))
         else:
-            outcome, result = _tdd_order_outcome(spec, config, root, gates_green=green)
+            outcome, result = _tdd_order_outcome(spec, config, root, gates_green=green, **head_kw)
             outcomes.append(outcome)
     return outcomes, result
 
@@ -429,6 +432,7 @@ def _revert_check_outcome(
     *,
     gates_green: bool,
     clock: Callable[[], float] = time.monotonic,
+    head_ref: str = "HEAD",
 ) -> GateOutcome:
     """Evaluate the opt-in ``revert-check`` gate (#1289): git and the test runs here, the
     decisions in :mod:`keel.revertcheck`.
@@ -444,7 +448,9 @@ def _revert_check_outcome(
         build_cmd=config.knobs.build_gate_cmd,
         gate_timeout_s=config.knobs.gate_timeout_s,
     )
-    verdict = _revert_check_verdict(settings, config, root, gates_green=gates_green, clock=clock)
+    verdict = _revert_check_verdict(
+        settings, config, root, gates_green=gates_green, clock=clock, head_ref=head_ref
+    )
     return _revert_check_gate_outcome(spec, verdict)
 
 
@@ -466,16 +472,19 @@ def _revert_check_verdict(
     *,
     gates_green: bool,
     clock: Callable[[], float],
+    head_ref: str = "HEAD",
 ) -> revertcheck.Verdict:
     tests = revertcheck.test_paths(config.policy_pack)
     early = revertcheck.precheck(settings, tests=tests, gates_green=gates_green)
     if early is not None:
         return early
     base_ref = _ship_base_ref(config.base_branch, root)
-    diff_text = git.revert_diff(base_ref, "HEAD", cwd=root)
-    head = git.rev_parse("HEAD", cwd=root)
+    diff_text = git.revert_diff(base_ref, head_ref, cwd=root)
+    head = git.rev_parse(head_ref, cwd=root)
     if diff_text is None or head is None:
-        return revertcheck.cannot_judge(f"could not read the diff between {base_ref} and HEAD")
+        return revertcheck.cannot_judge(
+            f"could not read the diff between {base_ref} and {head_ref}"
+        )
     files = revertcheck.parse_diff(diff_text)
     widened = revertcheck.context_problem(files)
     if widened is not None:
@@ -1845,6 +1854,68 @@ def _ship_base_ref(base_branch: str, root: str) -> str:
     return remote_ref if git.resolve_ref(remote_ref, cwd=root) else f"refs/heads/{base_branch}"
 
 
+def _ship_target_head(args: argparse.Namespace, config: cfg.ProjectConfig, transport) -> str | None:
+    """The pull request head commit ``keel ship`` should diff, or ``None`` for ``HEAD`` (#1589).
+
+    Prefers ``--head-sha`` when given, otherwise reads the pull request's ``headRefOid``
+    from GitHub when ``--pr`` is set over ``gh``.
+    """
+    explicit = getattr(args, "head_sha", None)
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    if args.pr is not None and transport.name == "gh":
+        repo = f"{config.owner}/{config.repo}" if config.owner and config.repo else None
+        return github.pr_head_ref_oid(args.pr, repo=repo, cwd=args.root)
+    return None
+
+
+def _resolve_ship_diff_refs(
+    args: argparse.Namespace, config: cfg.ProjectConfig, transport
+) -> tuple[str, str, str | None]:
+    """Resolve ``(base_ref, head_ref, refusal)`` for ``keel ship`` (#1589).
+
+    When a PR head is targeted (``--head-sha``, or ``headRefOid`` for ``--pr``), ensures
+    both the head commit and the base ref exist locally — fetching them from ``origin``
+    when missing — so the diff compares ``<base>...<head-sha>`` instead of the local
+    checkout's ``HEAD``. If the head commit still cannot be fetched and the local checkout
+    is at commit ``X``, refuses with a clear message instead of silently diffing ``HEAD``.
+
+    Post-merge ledger-only recording (``--pull-request`` without ``--pr``) uses the head
+    when it is locally available and stays fail-soft otherwise, because the PR branch may
+    have been deleted after a squash-merge.
+    """
+    base_ref = _ship_base_ref(config.base_branch, args.root)
+    target_head = _ship_target_head(args, config, transport)
+    if target_head is None:
+        return base_ref, "HEAD", None
+
+    ledger_only = args.pr is None and getattr(args, "ledger_pr", None) is not None
+    resolved_head = git.rev_parse(f"{target_head}^{{commit}}", cwd=args.root)
+    base_missing = git.rev_parse(base_ref, cwd=args.root) is None
+
+    if not ledger_only and (resolved_head is None or base_missing):
+        if git.remote_url("origin", cwd=args.root):
+            git.fetch("origin", config.base_branch, cwd=args.root)
+            base_ref = _ship_base_ref(config.base_branch, args.root)
+            if resolved_head is None:
+                git.fetch_commit("origin", target_head, pr=args.pr, cwd=args.root)
+                resolved_head = git.rev_parse(f"{target_head}^{{commit}}", cwd=args.root)
+
+    if resolved_head is not None:
+        return base_ref, resolved_head, None
+    if ledger_only:
+        return base_ref, "HEAD", None
+    checkout_head = git.rev_parse("HEAD", cwd=args.root)
+    if checkout_head is not None:
+        return (
+            base_ref,
+            target_head,
+            f"checkout is at {checkout_head}, PR head is {target_head}; "
+            f"run from a worktree at {target_head}",
+        )
+    return base_ref, target_head, None
+
+
 def _ship_rerecord_command(
     args: argparse.Namespace,
     *,
@@ -2090,10 +2161,18 @@ def _cmd_ship(args: argparse.Namespace) -> int:
     # The local base branch may lag behind the remote after a branch merged the
     # current base.  Use the fetched remote tip as the canonical comparison point
     # so ledger/closure files describe this branch's net change, not the commits
-    # imported by that merge (#1174).  Keep the local ref as a fail-soft fallback
-    # for offline repositories that have no remote-tracking branch.
-    base_ref = _ship_base_ref(config.base_branch, args.root)
-    changed_read = git.changed_files(base_ref, "HEAD", cwd=args.root)
+    # imported by that merge (#1174).  When assessing a PR head (#1589), diff
+    # against that commit rather than the local checkout's HEAD.
+    base_ref, diff_head, head_refusal = _resolve_ship_diff_refs(args, config, transport)
+    if head_refusal is not None:
+        if args.json:
+            print(
+                json.dumps({"contract": contract, "error": head_refusal}, indent=2, sort_keys=True)
+            )
+        else:
+            print(head_refusal, file=sys.stderr)
+        return 1
+    changed_read = git.changed_files(base_ref, diff_head, cwd=args.root)
     # None means git could not be read. Classify fail-closed to the strictest tier
     # rather than letting an unreadable diff look like an empty one — an empty list
     # classifies as TIER-2 and would silently drop a reviewer and the gating jury.
@@ -2101,7 +2180,8 @@ def _cmd_ship(args: argparse.Namespace) -> int:
     changed = changed_read or []
     # Same source as `changed`, so the tier is decided from one view of the change:
     # an unreadable diff yields {} and every path keeps the tier it already had.
-    artifacts_patches = classify.split_unified_diff(git.diff(base_ref, "HEAD", cwd=args.root))
+    diff_text = git.diff(base_ref, diff_head, cwd=args.root)
+    artifacts_patches = classify.split_unified_diff(diff_text)
     tier = (
         classify.UNKNOWN_TIER
         if changed_unreadable
@@ -2136,11 +2216,10 @@ def _cmd_ship(args: argparse.Namespace) -> int:
         return 1
     has_jury_gate = any(spec.kind == "builtin" and spec.id == gates.JURY_ID for spec in specs)
     jury_head_sha = (
-        getattr(args, "head_sha", None) or git.rev_parse("HEAD", cwd=args.root) or "HEAD"
+        (diff_head if diff_head != "HEAD" else (git.rev_parse("HEAD", cwd=args.root) or "HEAD"))
         if has_jury_gate
         else None
     )
-    diff_text = git.diff(base_ref, jury_head_sha or "HEAD", cwd=args.root)
     posted = _posted_panel(
         args,
         config,
@@ -2171,6 +2250,7 @@ def _cmd_ship(args: argparse.Namespace) -> int:
         ),
         config=config,
         root=args.root,
+        head_ref=diff_head,
     )
     outcomes = gates.mark_jury_reused(outcomes, posted[0] if posted is not None else None)
     recorded_results = dict(getattr(args, "gate_result", None) or ())

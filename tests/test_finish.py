@@ -20,14 +20,17 @@ from keel.runner import CommandResult
 
 
 def setUpModule():
-    """`keel finish --pr` reads the pull request's base (#1585). ``None`` keeps the
-    fixture's ``base_branch`` and stays off a live ``gh``."""
-    global _NO_REAL_PR_BASE
+    """`keel finish --pr` reads the pull request's base (#1585) and head (#1589).
+    ``None`` keeps the fixture's ``base_branch`` and stays off a live ``gh``."""
+    global _NO_REAL_PR_BASE, _NO_REAL_PR_HEAD
     _NO_REAL_PR_BASE = mock.patch("keel.github.pr_base_ref_name", lambda *_a, **_kw: None)
     _NO_REAL_PR_BASE.start()
+    _NO_REAL_PR_HEAD = mock.patch("keel.github.pr_head_ref_oid", lambda *_a, **_kw: None)
+    _NO_REAL_PR_HEAD.start()
 
 
 def tearDownModule():
+    _NO_REAL_PR_HEAD.stop()
     _NO_REAL_PR_BASE.stop()
 
 
@@ -1141,6 +1144,225 @@ class TestFinishAgainstTheRealHandlers(FinishCase):
         reason_line = next(line for line in out_human.splitlines() if "reason :" in line)
         self.assertIn("blocking findings from gate(s): build", reason_line)
         self.assertNotIn("model:<base>", reason_line)
+
+    @staticmethod
+    def _git(cwd, *args):
+        return subprocess.run(
+            ["git", "-C", str(cwd), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    def _init_pr_repo(self, root, *, file_count=8):
+        self._git(root, "init", "-b", "main")
+        self._git(root, "config", "user.email", "test@example.com")
+        self._git(root, "config", "user.name", "Test User")
+        self._git(root, "config", "commit.gpgsign", "false")
+        (Path(root) / "README.md").write_text("base\n", encoding="utf-8")
+        self._git(root, "add", "README.md")
+        self._git(root, "commit", "-m", "base")
+        main_sha = self._git(root, "rev-parse", "HEAD")
+
+        self._git(root, "checkout", "-b", "feat/pr-work")
+        src = Path(root) / "src"
+        src.mkdir()
+        expected = []
+        for i in range(file_count):
+            rel = f"src/f{i}.py"
+            (Path(root) / rel).write_text(f"v = {i}\n", encoding="utf-8")
+            expected.append(rel)
+        self._git(root, "add", "src")
+        self._git(root, "commit", "-m", "pr changes")
+        pr_head = self._git(root, "rev-parse", "HEAD")
+
+        self._git(root, "checkout", "-b", "other-branch", "main")
+        (Path(root) / "other.txt").write_text("unrelated branch\n", encoding="utf-8")
+        self._git(root, "add", "other.txt")
+        self._git(root, "commit", "-m", "other branch work")
+        other_sha = self._git(root, "rev-parse", "HEAD")
+        return main_sha, pr_head, other_sha, expected
+
+    def test_finish_from_another_branch_takes_changed_files_from_pr_head(self):
+        self.invoke_patch.stop()
+        main_sha, pr_head, _other_sha, expected = self._init_pr_repo(self.dir, file_count=8)
+        # Switch checkout back to main (where diff main...HEAD is empty) and dirty the
+        # working tree so neither HEAD nor the working tree matches the PR.
+        self._git(self.dir, "checkout", "main")
+        (Path(self.dir) / "README.md").write_text("dirty working tree\n", encoding="utf-8")
+
+        def snap(_args):
+            return (
+                "gh-graphql",
+                {
+                    "ci": _ci("pass"),
+                    "head_sha": pr_head,
+                    "branch": "feat/pr-work",
+                    "merge_state": "CLEAN",
+                },
+            )
+
+        self.snapshot_patch.stop()
+        with (
+            self._real_ship_context(merge_pr_ok=False),
+            mock.patch("keel.cli._merge_snapshot_over_best_transport", side_effect=snap),
+            mock.patch(
+                "keel.cli._verify_merge_evidence",
+                return_value={
+                    "head_sha": pr_head,
+                    "enforced": True,
+                    "verification": {"status": "pass", "missing": []},
+                },
+            ),
+            mock.patch("keel.cli.github.merge_pr", return_value=CommandResult(True, 0, "")),
+        ):
+            rc, doc, _ = self.finish(
+                "--head-sha",
+                pr_head,
+                "--approve-scope",
+                "filesystem,git,github",
+                "--operator",
+                "t",
+            )
+            self.assertEqual(rc, 0, doc)
+            ship_res = next(s for s in doc["steps"] if s["name"] == "ship")["output"]["result"]
+            self.assertEqual(ship_res["changed_file_count"], 8)
+            self.assertEqual(ship_res["changed_files"], expected)
+            self.assertNotEqual(ship_res["changed_file_count"], 0)
+            self.assertEqual(self._git(self.dir, "rev-parse", "HEAD"), main_sha)
+
+            # Also when running from another feature branch without explicit --head-sha
+            # (taking head_sha from the PR snapshot).
+            self._git(self.dir, "checkout", "--", "README.md")
+            self._git(self.dir, "checkout", "other-branch")
+            rc2, doc2, _ = self.finish(
+                "--approve-scope",
+                "filesystem,git,github",
+                "--operator",
+                "t",
+            )
+            self.assertEqual(rc2, 0, doc2)
+            ship_res2 = next(s for s in doc2["steps"] if s["name"] == "ship")["output"]["result"]
+            self.assertEqual(ship_res2["changed_file_count"], 8)
+            self.assertEqual(ship_res2["changed_files"], expected)
+            self.assertNotIn("other.txt", ship_res2["changed_files"])
+
+    def test_finish_fetches_missing_pr_head_and_base_from_origin(self):
+        self.invoke_patch.stop()
+        with tempfile.TemporaryDirectory() as remote_tmp:
+            bare = Path(remote_tmp) / "origin.git"
+            seed = Path(remote_tmp) / "seed"
+            seed.mkdir()
+            self._git(remote_tmp, "init", "--bare", str(bare))
+            _main_sha, pr_head, _other_sha, expected = self._init_pr_repo(seed, file_count=8)
+            self._git(seed, "remote", "add", "origin", str(bare))
+            self._git(seed, "push", "origin", "main")
+
+            # Clone before the PR commit exists on origin so checkout has no copy of it.
+            checkout = Path(remote_tmp) / "checkout"
+            self._git(remote_tmp, "clone", "--branch", "main", str(bare), str(checkout))
+            self._git(seed, "push", "origin", "feat/pr-work:refs/pull/7/head")
+            self.assertIsNone(cli.git.rev_parse(f"{pr_head}^{{commit}}", cwd=str(checkout)))
+            config = Path(checkout) / "project.yaml"
+            config.write_text(
+                "extends: keel\ncore_version: '^0.1'\nbase_branch: main\nrepo: tmp\n"
+                "gates: [build]\nknobs:\n  build_gate_cmd: 'true'\n",
+                encoding="utf-8",
+            )
+            self.dir = str(checkout)
+            self.config = str(config)
+
+            def snap(_args):
+                return (
+                    "gh-graphql",
+                    {
+                        "ci": _ci("pass"),
+                        "head_sha": pr_head,
+                        "branch": "feat/pr-work",
+                        "merge_state": "CLEAN",
+                    },
+                )
+
+            self.snapshot_patch.stop()
+            with (
+                self._real_ship_context(merge_pr_ok=False),
+                mock.patch("keel.cli._merge_snapshot_over_best_transport", side_effect=snap),
+                mock.patch(
+                    "keel.cli._verify_merge_evidence",
+                    return_value={
+                        "head_sha": pr_head,
+                        "enforced": True,
+                        "verification": {"status": "pass", "missing": []},
+                    },
+                ),
+                mock.patch("keel.cli.github.merge_pr", return_value=CommandResult(True, 0, "")),
+            ):
+                rc, doc, _ = self.finish(
+                    "--head-sha",
+                    pr_head,
+                    "--approve-scope",
+                    "filesystem,git,github",
+                    "--operator",
+                    "t",
+                )
+            self.assertEqual(rc, 0, doc)
+            ship_res = next(s for s in doc["steps"] if s["name"] == "ship")["output"]["result"]
+            self.assertEqual(ship_res["changed_file_count"], 8)
+            self.assertEqual(ship_res["changed_files"], expected)
+
+    def test_finish_refuses_when_pr_head_cannot_be_fetched(self):
+        self.invoke_patch.stop()
+        main_sha, _pr_head, _other_sha, _expected = self._init_pr_repo(self.dir, file_count=8)
+        self._git(self.dir, "checkout", "main")
+        missing_sha = "f" * 40
+
+        def snap(_args):
+            return (
+                "gh-graphql",
+                {
+                    "ci": _ci("pass"),
+                    "head_sha": missing_sha,
+                    "branch": "feat/missing",
+                    "merge_state": "CLEAN",
+                },
+            )
+
+        self.snapshot_patch.stop()
+        with (
+            self._real_ship_context(merge_pr_ok=False),
+            mock.patch("keel.cli._merge_snapshot_over_best_transport", side_effect=snap),
+        ):
+            rc, doc, _ = self.finish(
+                "--head-sha",
+                missing_sha,
+                "--approve-scope",
+                "filesystem,git,github",
+                "--operator",
+                "t",
+            )
+            rc_human, out_human, err_human = self.finish(
+                "--head-sha",
+                missing_sha,
+                "--approve-scope",
+                "filesystem,git,github",
+                "--operator",
+                "t",
+                json_out=False,
+            )
+
+        expected_msg = (
+            f"checkout is at {main_sha}, PR head is {missing_sha}; "
+            f"run from a worktree at {missing_sha}"
+        )
+        self.assertEqual(rc, 1, doc)
+        self.assertEqual((doc["status"], doc["stopped_at"]), ("fail", "ship"))
+        ship_step = next(s for s in doc["steps"] if s["name"] == "ship")
+        self.assertNotIn("result", ship_step["output"])
+        self.assertEqual(ship_step["output"]["error"], expected_msg)
+        self.assertIn(expected_msg, doc["reason"])
+        self.assertEqual(rc_human, 1)
+        self.assertIn(expected_msg, out_human)
+        self.assertIn(expected_msg, err_human)
 
 
 class TestStepRefusalReason(unittest.TestCase):

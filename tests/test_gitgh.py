@@ -196,6 +196,50 @@ class TestGit(unittest.TestCase):
             ["git", "fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main"],
         )
 
+    def test_fetch_commit_fetches_hex_sha_and_falls_back_to_pr_ref(self):
+        rec = _Recorder()
+        res = git.fetch_commit("origin", SHA_A, pr=7, _run=rec)
+        self.assertTrue(res.ok)
+        self.assertEqual(rec.calls, [["git", "fetch", "--quiet", "--no-tags", "origin", SHA_A]])
+
+        calls = []
+
+        def fail_sha_then_ok(argv, **_kw):
+            calls.append(argv)
+            if argv[-1] == SHA_A:
+                return _Proc(128, "", "unadvertised object")
+            return _Proc(0, "", "")
+
+        res = git.fetch_commit("origin", SHA_A, pr=7, _run=fail_sha_then_ok)
+        self.assertTrue(res.ok)
+        self.assertEqual(
+            calls,
+            [
+                ["git", "fetch", "--quiet", "--no-tags", "origin", SHA_A],
+                ["git", "fetch", "--quiet", "--no-tags", "origin", "refs/pull/7/head"],
+            ],
+        )
+
+        # Without a PR number, a failed SHA fetch returns that failure without retrying.
+        rec_fail = _Recorder(code=128, err="no such object")
+        res = git.fetch_commit("origin", SHA_A, _run=rec_fail)
+        self.assertFalse(res.ok)
+        self.assertEqual(len(rec_fail.calls), 1)
+
+        # A non-hex value (e.g. leading `-`) is never handed to `git fetch`, but falls back
+        # to `refs/pull/<pr>/head` when a PR number is given.
+        rec_opt = _Recorder()
+        res = git.fetch_commit("origin", "--upload-pack=evil", pr=9, _run=rec_opt)
+        self.assertTrue(res.ok)
+        self.assertEqual(
+            rec_opt.calls,
+            [["git", "fetch", "--quiet", "--no-tags", "origin", "refs/pull/9/head"]],
+        )
+        rec_bad = _Recorder()
+        res = git.fetch_commit("origin", "--upload-pack=evil", _run=rec_bad)
+        self.assertFalse(res.ok)
+        self.assertEqual(rec_bad.calls, [])
+
     def test_resolve_ref_asks_for_the_exact_ref(self):
         # `show-ref --verify` looks nowhere but the named ref; `rev-parse` would fall back
         # through refs/tags/<ref> and refs/heads/<ref> when it is missing (#1223).
@@ -515,6 +559,36 @@ class TestGitHub(unittest.TestCase):
         self.assertEqual(rec.calls[0][-2:], ["--repo", "acme/tmp"])
         rec = _Recorder(out="main\n")
         github.pr_base_ref_name(6, _run=rec)
+        self.assertNotIn("--repo", rec.calls[0])
+
+    def test_pr_head_ref_oid_reads_headRefOid(self):
+        rec = _Recorder(out=f"{SHA_A}\n")
+        self.assertEqual(github.pr_head_ref_oid(1589, _run=rec), SHA_A)
+        self.assertEqual(
+            rec.calls[0],
+            [
+                "gh",
+                "pr",
+                "view",
+                "1589",
+                "--json",
+                "headRefOid",
+                "--jq",
+                ".headRefOid",
+            ],
+        )
+
+    def test_pr_head_ref_oid_blank_or_failed_is_none(self):
+        self.assertIsNone(github.pr_head_ref_oid(1, _run=_Recorder(out="")))
+        self.assertIsNone(github.pr_head_ref_oid(1, _run=_Recorder(out="  \n")))
+        self.assertIsNone(github.pr_head_ref_oid(1, _run=_Recorder(code=1, err="no such pr")))
+
+    def test_pr_head_ref_oid_pins_the_repository(self):
+        rec = _Recorder(out=f"{SHA_A}\n")
+        self.assertEqual(github.pr_head_ref_oid(6, repo="acme/tmp", _run=rec), SHA_A)
+        self.assertEqual(rec.calls[0][-2:], ["--repo", "acme/tmp"])
+        rec = _Recorder(out=f"{SHA_A}\n")
+        github.pr_head_ref_oid(6, _run=rec)
         self.assertNotIn("--repo", rec.calls[0])
 
     def test_pr_labels_argv_and_parse(self):
