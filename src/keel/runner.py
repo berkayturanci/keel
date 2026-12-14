@@ -206,6 +206,7 @@ def command_gate_runner(
     repo_root: str | None = None,
     *,
     timeout: int = DEFAULT_GATE_TIMEOUT_S,
+    env: dict[str, str] | None = None,
     _run=subprocess.run,
 ) -> GateRunner:
     """A :data:`keel.gates.GateRunner` that executes ``command`` gates via the shell.
@@ -234,7 +235,7 @@ def command_gate_runner(
             # than "configure it".
             return False, [unconfigured_finding(spec)], False, False
         limit = timeout if spec.timeout is None else spec.timeout
-        result = run_command(spec.run, cwd=repo_root, timeout=limit, _run=_run)
+        result = run_command(spec.run, cwd=repo_root, timeout=limit, env=env, _run=_run)
         if result.ok:
             return True, [], False, False
         severity = _ON_FAIL_SEVERITY[spec.on_fail]

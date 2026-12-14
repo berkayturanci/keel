@@ -22,7 +22,7 @@ import shutil
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -153,6 +153,8 @@ def _gate_runner(
     root: str,
     diff_text: str,
     *,
+    command_cwd: str | None = None,
+    command_env: dict[str, str] | None = None,
     jury_mode: str = "gating",
     timeout: int = DEFAULT_GATE_TIMEOUT_S,
     run_jury: bool = True,
@@ -184,7 +186,11 @@ def _gate_runner(
     gate run (#1165) must not dispatch a cross-vendor panel on every iteration, and a
     seat nobody staffed is never recorded as a pass.
     """
-    commands = command_gate_runner(root, timeout=timeout)
+    commands = command_gate_runner(
+        root if command_cwd is None else command_cwd,
+        timeout=timeout,
+        env=command_env,
+    )
 
     def run(spec: GateSpec):
         # Same shape the jury takes below, and the same reason: a gate this run is not
@@ -225,6 +231,7 @@ def _tdd_order_outcome(
     root: str,
     *,
     gates_green: bool,
+    head_ref: str = "HEAD",
 ) -> tuple[GateOutcome, tdd.OrderResult]:
     """Evaluate the pure ``tdd-order`` gate: git through the seam, the decision in core.
 
@@ -244,7 +251,7 @@ def _tdd_order_outcome(
     """
     result = tdd.check_order(
         tdd.parse_commits(
-            git.commit_log(_ship_base_ref(config.base_branch, root), "HEAD", cwd=root)
+            git.commit_log(_ship_base_ref(config.base_branch, root), head_ref, cwd=root)
         ),
         test_globs=tdd.test_globs(config.policy_pack),
         gates_green=gates_green,
@@ -262,6 +269,7 @@ def _posted_panel(
     *,
     gating: bool,
     review_contract: dict[str, Any] | None = None,
+    head_sha: str | None = None,
 ) -> tuple[gates.PanelReuse, tuple[bool, list[fnd.Finding]]] | None:
     """The jury verdict already posted for the head being certified, ready to reuse (#1437).
 
@@ -283,7 +291,7 @@ def _posted_panel(
     if not any(spec.kind == "builtin" and spec.id == gates.JURY_ID for spec in specs):
         return None
     pr = args.pr if args.pr is not None else args.ledger_pr
-    head = args.head_sha
+    head = head_sha if head_sha is not None else args.head_sha
     if pr is None or not head or transport.name != "gh" or not transport.supports("comments"):
         return None
     contract = review_contract or {}
@@ -367,6 +375,7 @@ def _run_planned_gates(
     config: cfg.ProjectConfig,
     root: str,
     phases: frozenset[str] | None = None,
+    head_ref: str = "HEAD",
 ) -> tuple[list[GateOutcome], tdd.OrderResult | None]:
     """Run the planned gates, evaluating the deferred ``tdd-order`` gate last.
 
@@ -401,6 +410,7 @@ def _run_planned_gates(
         # test-first history beside `FAIL gates` certified `tdd-order` green (#1368 review).
         judged.append(empty)
     green = not fnd.summarize(gates.collect_findings(judged)).blocked
+    head_kw = {"head_ref": head_ref} if head_ref != "HEAD" else {}
     result = None
     for spec in later:
         # The deferred gates are evaluated here rather than through the runner, so the
@@ -415,9 +425,9 @@ def _run_planned_gates(
             verdict = revertcheck.cannot_judge(revertcheck.PLANNED_ALONE)
             outcomes.append(_revert_check_gate_outcome(spec, verdict))
         elif spec.id == revertcheck.GATE_ID:
-            outcomes.append(_revert_check_outcome(spec, config, root, gates_green=green))
+            outcomes.append(_revert_check_outcome(spec, config, root, gates_green=green, **head_kw))
         else:
-            outcome, result = _tdd_order_outcome(spec, config, root, gates_green=green)
+            outcome, result = _tdd_order_outcome(spec, config, root, gates_green=green, **head_kw)
             outcomes.append(outcome)
     return outcomes, result
 
@@ -429,6 +439,7 @@ def _revert_check_outcome(
     *,
     gates_green: bool,
     clock: Callable[[], float] = time.monotonic,
+    head_ref: str = "HEAD",
 ) -> GateOutcome:
     """Evaluate the opt-in ``revert-check`` gate (#1289): git and the test runs here, the
     decisions in :mod:`keel.revertcheck`.
@@ -444,7 +455,9 @@ def _revert_check_outcome(
         build_cmd=config.knobs.build_gate_cmd,
         gate_timeout_s=config.knobs.gate_timeout_s,
     )
-    verdict = _revert_check_verdict(settings, config, root, gates_green=gates_green, clock=clock)
+    verdict = _revert_check_verdict(
+        settings, config, root, gates_green=gates_green, clock=clock, head_ref=head_ref
+    )
     return _revert_check_gate_outcome(spec, verdict)
 
 
@@ -466,16 +479,19 @@ def _revert_check_verdict(
     *,
     gates_green: bool,
     clock: Callable[[], float],
+    head_ref: str = "HEAD",
 ) -> revertcheck.Verdict:
     tests = revertcheck.test_paths(config.policy_pack)
     early = revertcheck.precheck(settings, tests=tests, gates_green=gates_green)
     if early is not None:
         return early
     base_ref = _ship_base_ref(config.base_branch, root)
-    diff_text = git.revert_diff(base_ref, "HEAD", cwd=root)
-    head = git.rev_parse("HEAD", cwd=root)
+    diff_text = git.revert_diff(base_ref, head_ref, cwd=root)
+    head = git.rev_parse(head_ref, cwd=root)
     if diff_text is None or head is None:
-        return revertcheck.cannot_judge(f"could not read the diff between {base_ref} and HEAD")
+        return revertcheck.cannot_judge(
+            f"could not read the diff between {base_ref} and {head_ref}"
+        )
     files = revertcheck.parse_diff(diff_text)
     widened = revertcheck.context_problem(files)
     if widened is not None:
@@ -1845,6 +1861,124 @@ def _ship_base_ref(base_branch: str, root: str) -> str:
     return remote_ref if git.resolve_ref(remote_ref, cwd=root) else f"refs/heads/{base_branch}"
 
 
+def _ship_target_head(
+    args: argparse.Namespace, config: cfg.ProjectConfig, transport
+) -> tuple[str | None, str | None]:
+    """The pull request head commit ``keel ship`` should diff, or a refusal (#1589).
+
+    Returns ``(head_sha, refusal)``:
+    - ``(None, None)`` when no pull request is targeted (diff local ``HEAD``).
+    - ``(sha, None)`` when ``--head-sha`` is given or ``--pr`` resolves via ``gh``.
+    - ``(None, reason)`` when ``--pr`` is given without ``--head-sha`` and the PR head
+      cannot be read (failed/blank ``gh`` lookup or non-``gh`` transport).
+    """
+    explicit = getattr(args, "head_sha", None)
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip(), None
+    if args.pr is not None:
+        oid: str | None = None
+        if transport.name == "gh":
+            repo = f"{config.owner}/{config.repo}" if config.owner and config.repo else None
+            oid = github.pr_head_ref_oid(args.pr, repo=repo, cwd=args.root)
+        if oid and oid.strip():
+            return oid.strip(), None
+        return None, f"could not read the PR head for #{args.pr}; pass --head-sha"
+    return None, None
+
+
+def _resolve_ship_diff_refs(
+    args: argparse.Namespace, config: cfg.ProjectConfig, transport
+) -> tuple[str, str, str | None]:
+    """Resolve ``(base_ref, head_ref, refusal)`` for ``keel ship`` (#1589).
+
+    When a PR head is targeted (``--head-sha``, or ``headRefOid`` for ``--pr``), ensures
+    both the head commit and the base ref exist locally — fetching them from ``origin``
+    when missing — so the diff compares ``<base>...<head-sha>`` instead of the local
+    checkout's ``HEAD``. If the PR head cannot be read or the commit still cannot be
+    fetched, refuses with a clear message instead of silently diffing ``HEAD``.
+
+    Post-merge ledger-only recording (``--pull-request`` without ``--pr``) uses the head
+    when it is locally available and stays fail-soft otherwise, because the PR branch may
+    have been deleted after a squash-merge.
+    """
+    base_ref = _ship_base_ref(config.base_branch, args.root)
+    target_head, target_refusal = _ship_target_head(args, config, transport)
+    if target_refusal is not None:
+        return base_ref, "HEAD", target_refusal
+    if target_head is None:
+        return base_ref, "HEAD", None
+
+    ledger_only = args.pr is None and getattr(args, "ledger_pr", None) is not None
+    resolved_head = git.rev_parse(f"{target_head}^{{commit}}", cwd=args.root)
+    base_missing = git.rev_parse(base_ref, cwd=args.root) is None
+
+    if not ledger_only and (resolved_head is None or base_missing):
+        if git.remote_url("origin", cwd=args.root):
+            git.fetch("origin", config.base_branch, cwd=args.root)
+            base_ref = _ship_base_ref(config.base_branch, args.root)
+            if resolved_head is None:
+                git.fetch_commit("origin", target_head, pr=args.pr, cwd=args.root)
+                resolved_head = git.rev_parse(f"{target_head}^{{commit}}", cwd=args.root)
+
+    if resolved_head is not None:
+        return base_ref, resolved_head, None
+    if ledger_only:
+        return base_ref, "HEAD", None
+    checkout_head = git.rev_parse("HEAD", cwd=args.root)
+    if checkout_head is not None:
+        return (
+            base_ref,
+            target_head,
+            f"checkout is at {checkout_head}, PR head is {target_head}; "
+            f"run from a worktree at {target_head}",
+        )
+    return (
+        base_ref,
+        target_head,
+        f"PR head {target_head} is not present locally and checkout HEAD is unreadable; "
+        f"run from a worktree at {target_head}",
+    )
+
+
+@contextlib.contextmanager
+def _ship_gate_cwd(
+    root: str, diff_head: str
+) -> Iterator[tuple[str | None, dict[str, str] | None, str | None]]:
+    """Working directory and env for command gates during ``keel ship`` (#1589).
+
+    When ``diff_head`` is a resolved commit that differs from the checkout's ``HEAD``,
+    checks it out into a temporary detached worktree and removes it on exit so command
+    gates run on the PR head tree rather than the operator's checkout. If the worktree
+    cannot be created, yields ``(None, None, refusal)`` so ``_cmd_ship`` refuses before
+    running any gate. When ``diff_head`` is ``"HEAD"`` or already matches the checkout's
+    ``HEAD``, yields ``(root, None, None)`` with no worktree.
+    """
+    if diff_head == "HEAD":
+        yield root, None, None
+        return
+    checkout_head = git.rev_parse("HEAD", cwd=root)
+    if checkout_head == diff_head:
+        yield root, None, None
+        return
+    with tempfile.TemporaryDirectory(prefix="keel-ship-gates-", ignore_cleanup_errors=True) as d:
+        scratch, hooks = os.path.join(d, "worktree"), os.path.join(d, "hooks")
+        os.mkdir(hooks)
+        added = git.worktree_add_detached(scratch, diff_head, hooks_path=hooks, cwd=root)
+        if not added.ok:
+            where = checkout_head if checkout_head is not None else "unknown HEAD"
+            yield (
+                None,
+                None,
+                f"checkout is at {where}, PR head is {diff_head}; "
+                f"run from a worktree at {diff_head}",
+            )
+            return
+        try:
+            yield scratch, git.scratch_env(), None
+        finally:
+            git.worktree_remove(scratch, cwd=root)
+
+
 def _ship_rerecord_command(
     args: argparse.Namespace,
     *,
@@ -1853,6 +1987,7 @@ def _ship_rerecord_command(
     approved_scopes: tuple[str, ...],
     approval_operator: str | None,
     consent_mode: str,
+    head_sha: str | None,
 ) -> str:
     """Build the ``keel ship`` command that records a gates-pass without a capture marker."""
     parts = ["keel", command, shlex.quote(args.path)]
@@ -1865,7 +2000,7 @@ def _ship_rerecord_command(
         ("--pr", args.pr),
         ("--pull-request", args.ledger_pr if args.pr is None else None),
         ("--branch", args.branch),
-        ("--head-sha", args.head_sha),
+        ("--head-sha", head_sha),
         ("--capture-status", CAPTURE_STATUS_NOT_RUN),
         ("--implementer", args.implementer),
         ("--approve-scope", ",".join(approved_scopes) if approved_scopes else None),
@@ -2022,6 +2157,7 @@ def _cmd_ship(args: argparse.Namespace) -> int:
             approved_scopes=approved_scopes,
             approval_operator=approval_operator,
             consent_mode=consent_mode,
+            head_sha=args.head_sha,
         )
         message = (
             "--capture-status is required when --live --append-ledger is used; "
@@ -2090,10 +2226,19 @@ def _cmd_ship(args: argparse.Namespace) -> int:
     # The local base branch may lag behind the remote after a branch merged the
     # current base.  Use the fetched remote tip as the canonical comparison point
     # so ledger/closure files describe this branch's net change, not the commits
-    # imported by that merge (#1174).  Keep the local ref as a fail-soft fallback
-    # for offline repositories that have no remote-tracking branch.
-    base_ref = _ship_base_ref(config.base_branch, args.root)
-    changed_read = git.changed_files(base_ref, "HEAD", cwd=args.root)
+    # imported by that merge (#1174).  When assessing a PR head (#1589), diff
+    # against that commit rather than the local checkout's HEAD.
+    base_ref, diff_head, head_refusal = _resolve_ship_diff_refs(args, config, transport)
+    if head_refusal is not None:
+        if args.json:
+            print(
+                json.dumps({"contract": contract, "error": head_refusal}, indent=2, sort_keys=True)
+            )
+        else:
+            print(head_refusal, file=sys.stderr)
+        return 1
+    resolved_head_sha = diff_head if diff_head != "HEAD" else args.head_sha
+    changed_read = git.changed_files(base_ref, diff_head, cwd=args.root)
     # None means git could not be read. Classify fail-closed to the strictest tier
     # rather than letting an unreadable diff look like an empty one — an empty list
     # classifies as TIER-2 and would silently drop a reviewer and the gating jury.
@@ -2101,7 +2246,8 @@ def _cmd_ship(args: argparse.Namespace) -> int:
     changed = changed_read or []
     # Same source as `changed`, so the tier is decided from one view of the change:
     # an unreadable diff yields {} and every path keeps the tier it already had.
-    artifacts_patches = classify.split_unified_diff(git.diff(base_ref, "HEAD", cwd=args.root))
+    diff_text = git.diff(base_ref, diff_head, cwd=args.root)
+    artifacts_patches = classify.split_unified_diff(diff_text)
     tier = (
         classify.UNKNOWN_TIER
         if changed_unreadable
@@ -2136,11 +2282,10 @@ def _cmd_ship(args: argparse.Namespace) -> int:
         return 1
     has_jury_gate = any(spec.kind == "builtin" and spec.id == gates.JURY_ID for spec in specs)
     jury_head_sha = (
-        getattr(args, "head_sha", None) or git.rev_parse("HEAD", cwd=args.root) or "HEAD"
+        (diff_head if diff_head != "HEAD" else (git.rev_parse("HEAD", cwd=args.root) or "HEAD"))
         if has_jury_gate
         else None
     )
-    diff_text = git.diff(base_ref, jury_head_sha or "HEAD", cwd=args.root)
     posted = _posted_panel(
         args,
         config,
@@ -2148,30 +2293,47 @@ def _cmd_ship(args: argparse.Namespace) -> int:
         transport,
         gating=review_contract["jury"]["mode"] == "gating",
         review_contract=review_contract,
+        head_sha=resolved_head_sha,
     )
-    outcomes, tdd_result = _run_planned_gates(
-        specs,
-        _gate_runner(
-            args.root,
-            diff_text,
-            jury_mode=review_contract["jury"]["mode"],
-            timeout=config.knobs.gate_timeout_s,
-            posted_panel=posted[1] if posted is not None else None,
-            head_sha=jury_head_sha,
-            base_facts=(
-                _pr_base_facts(
-                    config,
-                    args.pr if args.pr is not None else args.ledger_pr,
-                    root=args.root,
-                    transport=transport,
+    with _ship_gate_cwd(args.root, diff_head) as (gate_cwd, gate_env, worktree_refusal):
+        if worktree_refusal is not None:
+            if args.json:
+                print(
+                    json.dumps(
+                        {"contract": contract, "error": worktree_refusal},
+                        indent=2,
+                        sort_keys=True,
+                    )
                 )
-                if has_jury_gate and posted is None
-                else None
+            else:
+                print(worktree_refusal, file=sys.stderr)
+            return 1
+        outcomes, tdd_result = _run_planned_gates(
+            specs,
+            _gate_runner(
+                args.root,
+                diff_text,
+                command_cwd=gate_cwd,
+                command_env=gate_env,
+                jury_mode=review_contract["jury"]["mode"],
+                timeout=config.knobs.gate_timeout_s,
+                posted_panel=posted[1] if posted is not None else None,
+                head_sha=jury_head_sha,
+                base_facts=(
+                    _pr_base_facts(
+                        config,
+                        args.pr if args.pr is not None else args.ledger_pr,
+                        root=args.root,
+                        transport=transport,
+                    )
+                    if has_jury_gate and posted is None
+                    else None
+                ),
             ),
-        ),
-        config=config,
-        root=args.root,
-    )
+            config=config,
+            root=args.root,
+            head_ref=diff_head,
+        )
     outcomes = gates.mark_jury_reused(outcomes, posted[0] if posted is not None else None)
     recorded_results = dict(getattr(args, "gate_result", None) or ())
     planned = {spec.id for spec in specs}
@@ -2307,7 +2469,7 @@ def _cmd_ship(args: argparse.Namespace) -> int:
         ledger.capture_marker_for_head(
             existing_ledger_records,
             pr_number=args.ledger_pr or args.pr,
-            head_sha=args.head_sha,
+            head_sha=resolved_head_sha,
         )
         if args.append_ledger and args.live and capture_status_value is not None
         else None
@@ -2322,7 +2484,13 @@ def _cmd_ship(args: argparse.Namespace) -> int:
         None
         if capture_clash is not None or args.capture_artifact
         else _write_learning_sink(
-            args, config, capture_changed, existing_ledger_records, outcomes, capture_facts
+            args,
+            config,
+            capture_changed,
+            existing_ledger_records,
+            outcomes,
+            capture_facts,
+            head_sha=resolved_head_sha,
         )
     )
     capture_reason_value = args.capture_reason
@@ -2352,7 +2520,7 @@ def _cmd_ship(args: argparse.Namespace) -> int:
         issue_number=args.issue,
         pr_number=args.ledger_pr or args.pr,
         branch=args.branch,
-        head_sha=args.head_sha,
+        head_sha=resolved_head_sha,
         capture_status=capture_status_value,
         capture_not_run=args.capture_status == CAPTURE_STATUS_NOT_RUN,
         capture_reason=capture_reason_value,
@@ -2455,6 +2623,7 @@ def _cmd_ship(args: argparse.Namespace) -> int:
                 approved_scopes=approved_scopes,
                 approval_operator=approval_operator,
                 consent_mode=consent_mode,
+                head_sha=resolved_head_sha,
             )
 
     if args.json:
@@ -9606,7 +9775,12 @@ def _finish_wait_ci(args: argparse.Namespace, config: cfg.ProjectConfig) -> dict
 
         if action == finish.ACTION_PROCEED:
             if not getattr(args, "head_sha", None):
-                args.head_sha = snapshot.get("head_sha") or git.rev_parse("HEAD", cwd=args.root)
+                repo = f"{config.owner}/{config.repo}" if config.owner and config.repo else None
+                args.head_sha = snapshot.get("head_sha") or (
+                    github.pr_head_ref_oid(args.pr, repo=repo, cwd=args.root)
+                    if args.pr is not None
+                    else git.rev_parse("HEAD", cwd=args.root)
+                )
             if not getattr(args, "branch", None):
                 args.branch = snapshot.get("branch") or git.current_branch(cwd=args.root)
             return _finish_ci_result("pass", "CI is green", **ctx)
@@ -12943,7 +13117,14 @@ def _learning_sections(args, outcomes, body: str) -> tuple[str, str, str, str]:
 
 
 def _write_learning_sink(
-    args, config, changed_files, existing_records, outcomes, facts
+    args,
+    config,
+    changed_files,
+    existing_records,
+    outcomes,
+    facts,
+    *,
+    head_sha: str | None = None,
 ) -> dict | None:
     """Write this run's learning document, or `None` when there is nothing to write.
 
@@ -13050,7 +13231,7 @@ def _write_learning_sink(
         # The **Files** section links each path on GitHub at this head when the
         # sink is outside the checkout (#1166); an in-repo sink links relatively
         # and never reads it.
-        head_sha=args.head_sha,
+        head_sha=args.head_sha if head_sha is None else head_sha,
     )
     # **Absolute, so the recorded path means one thing.** `--root` is whatever the
     # operator typed: `.`, an absolute path, or a relative `repo`. Recording the

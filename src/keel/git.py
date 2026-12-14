@@ -110,6 +110,43 @@ def fetch(remote: str, ref: str, *, cwd: str | None = None, _run=None) -> Comman
     )
 
 
+_HEX_SHA_RE = re.compile(r"\A[0-9a-fA-F]{4,64}\Z")
+
+
+def fetch_commit(
+    remote: str,
+    sha: str,
+    *,
+    pr: int | None = None,
+    cwd: str | None = None,
+    _run=None,
+) -> CommandResult:
+    """Fetch commit ``sha`` from ``remote``, falling back to ``refs/pull/<pr>/head`` (#1589).
+
+    ``sha`` is checked as hexadecimal before passing it to ``git fetch`` so a stray leading
+    ``-`` can never be read as an option (same guard as :func:`fetch`). When a direct SHA
+    fetch is rejected by the server (or ``sha`` is not hex) and ``pr`` is known, falls back
+    to fetching ``refs/pull/<pr>/head``.
+    """
+    if _HEX_SHA_RE.match(sha):
+        result = run_argv(
+            ["git", "fetch", "--quiet", "--no-tags", remote, sha],
+            cwd=cwd,
+            **_kw(_run),
+        )
+        if result.ok:
+            return result
+    else:
+        result = CommandResult(False, 1, f"invalid commit sha: {sha!r}")
+    if pr is not None:
+        return run_argv(
+            ["git", "fetch", "--quiet", "--no-tags", remote, f"refs/pull/{int(pr)}/head"],
+            cwd=cwd,
+            **_kw(_run),
+        )
+    return result
+
+
 def worktree_add(
     base: str, branch: str, path: str, *, cwd: str | None = None, _run=None
 ) -> CommandResult:

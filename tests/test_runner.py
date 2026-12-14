@@ -140,6 +140,17 @@ class TestCommandGateRunner(unittest.TestCase):
         self.assertEqual(findings[0].line, 42)
         self.assertTrue(findings[0].anchorable)
 
+    def test_env_is_forwarded_to_run_command(self):
+        seen = {}
+
+        def _capture(*a, **k):
+            seen["env"] = k["env"]
+            return _Proc(0)
+
+        custom_env = {"KEEL_CUSTOM": "1"}
+        runner.command_gate_runner(env=custom_env, _run=_capture)(self._spec())
+        self.assertIs(seen["env"], custom_env)
+
 
 class TestGateTimeout(unittest.TestCase):
     """A timeout is reported apart from a failure — but still blocks (#622)."""

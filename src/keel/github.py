@@ -316,6 +316,25 @@ def pr_base_ref_name(
     return name or None
 
 
+def pr_head_ref_oid(
+    pr: int | str, *, repo: str | None = None, cwd: str | None = None, _run=None
+) -> str | None:
+    """The pull request's head commit OID, or ``None`` when ``gh`` could not say (#1589).
+
+    ``gh pr view <pr> --json headRefOid``. ``None`` is a failed call or a blank OID.
+    ``repo`` (``owner/name``) pins the read like :func:`pr_base_ref_name`, so a fork's
+    pull request with the same number is never read instead.
+    """
+    argv = ["gh", "pr", "view", str(pr), "--json", "headRefOid", "--jq", ".headRefOid"]
+    if repo:
+        argv += ["--repo", repo]
+    result = run_argv(argv, cwd=cwd, **_kw(_run))
+    if not result.ok:
+        return None
+    oid = result.stdout.strip()
+    return oid or None
+
+
 def pr_files(pr: int | str, *, cwd: str | None = None, _run=None, _sleep=None) -> list[str] | None:
     """Paths the pull request changed — what it *meant* to change (#561).
 

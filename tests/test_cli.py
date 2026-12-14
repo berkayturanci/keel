@@ -36,6 +36,7 @@ from keel import (
     runtime,
     ship,
     stepverifier,
+    yaml_helper,
 )
 from keel import findings as fnd
 from keel.runner import CommandResult
@@ -181,7 +182,7 @@ def setUpModule():
     through their injection seams.
     """
     global _NO_REAL_JURY, _NO_GH_AUTH_PROBE, _NO_REAL_PROVIDER_PROBE, _NO_REAL_JURY_RUNNER
-    global _NO_REAL_PR_LABELS, _NO_REAL_PR_BASE
+    global _NO_REAL_PR_LABELS, _NO_REAL_PR_BASE, _NO_REAL_PR_HEAD
     _NO_REAL_JURY = patch("keel.jury.available", return_value=False)
     _NO_REAL_JURY.start()
     _NO_GH_AUTH_PROBE = patch("keel.runtime.detect", _detect_without_probing_gh)
@@ -197,16 +198,19 @@ def setUpModule():
     # subject, and it failed on CI while passing on a workstation.
     _NO_REAL_JURY_RUNNER = patch("keel.providerprobe.probe_jury_runner", lambda **_kw: _RUNNER)
     _NO_REAL_JURY_RUNNER.start()
-    # `ship --pr N` reads the PR's labels (#1504) and, with `review` / `merge` /
-    # `finish`, its base branch (#1585). `None` is "gh could not be asked" — what a
-    # hermetic runner reports — so no test here reaches the real GitHub by accident.
+    # `ship --pr N` reads the PR's labels (#1504), base branch (#1585), and head OID
+    # (#1589). `None` is "gh could not be asked" — what a hermetic runner reports —
+    # so no test here reaches the real GitHub by accident.
     _NO_REAL_PR_LABELS = patch("keel.github.pr_labels", lambda *_a, **_kw: None)
     _NO_REAL_PR_LABELS.start()
     _NO_REAL_PR_BASE = patch("keel.github.pr_base_ref_name", lambda *_a, **_kw: None)
     _NO_REAL_PR_BASE.start()
+    _NO_REAL_PR_HEAD = patch("keel.github.pr_head_ref_oid", lambda *_a, **_kw: None)
+    _NO_REAL_PR_HEAD.start()
 
 
 def tearDownModule():
+    _NO_REAL_PR_HEAD.stop()
     _NO_REAL_PR_BASE.stop()
     _NO_REAL_PR_LABELS.stop()
     _NO_REAL_JURY_RUNNER.stop()
@@ -1712,28 +1716,26 @@ class TestShip(unittest.TestCase):
             self.assertFalse(jury_outcome_no_head["ok"])
             self.assertEqual(jury_outcome_no_head["findings"][0]["source"], "jury:review-checkout")
 
-            # Without a jury gate, --head-sha (e.g. unfetched remote SHA) does not replace
-            # the diff base used by ship.
-            diff_heads: list[str] = []
-
-            def spy_diff(base, head="HEAD", *, cwd=None):
-                diff_heads.append(head)
-                return ""
-
-            with patch("keel.git.diff", side_effect=spy_diff):
-                rc_no_jury, _, _ = run(
-                    [
-                        "ship",
-                        _write_config("'true'"),
-                        "--root",
-                        d,
-                        "--head-sha",
-                        "deadbeef99999999",
-                        "--json",
-                    ]
-                )
-            self.assertEqual(rc_no_jury, 0)
-            self.assertEqual(diff_heads, ["HEAD", "HEAD"])
+            # Even without a jury gate, an unfetched --head-sha refuses rather than
+            # silently diffing local HEAD (#1589).
+            checkout_sha = git.rev_parse("HEAD", cwd=d)
+            rc_unfetched, out_unfetched, _ = run(
+                [
+                    "ship",
+                    _write_config("'true'"),
+                    "--root",
+                    d,
+                    "--head-sha",
+                    "deadbeef99999999",
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc_unfetched, 1)
+            self.assertEqual(
+                json.loads(out_unfetched)["error"],
+                f"checkout is at {checkout_sha}, PR head is deadbeef99999999; "
+                "run from a worktree at deadbeef99999999",
+            )
 
     def test_worktree_remove_resolves_relative_path_against_root_when_cwd_differs(self):
         with tempfile.TemporaryDirectory() as d:
@@ -11287,11 +11289,13 @@ class TestShipEarlyAttribution(unittest.TestCase):
             tempfile.TemporaryDirectory() as d,
             patch("keel.cli.runtime.detect", return_value=self.GH_UP),
             patch("keel.cli.github.pr_labels", return_value=labels),
+            patch("keel.cli.github.pr_head_ref_oid", return_value="abc123"),
             patch("keel.cli.github.ci_conclusion", return_value="SUCCESS"),
             patch("keel.cli.github.ci_check_names", return_value=["CI"]),
             patch("keel.cli.github.ci_workflow_names", return_value=None),
             # The checkout is on a keel-shaped branch whatever the PR is: it must not count.
             patch("keel.cli.git.current_branch", return_value="fix/issue-7-checkout"),
+            patch("keel.cli.git.rev_parse", return_value="abc123"),
             patch("keel.cli.git.changed_files", return_value=[]),
             patch("keel.cli.git.diff", return_value=""),
             patch("keel.cli._gh_json_list", side_effect=gh_list),
@@ -11495,6 +11499,8 @@ class TestShipCiVisibility(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as d,
             patch("keel.cli.runtime.detect", return_value=self.GH_UP),
+            patch("keel.cli.github.pr_head_ref_oid", return_value="abc123"),
+            patch("keel.cli.git.rev_parse", return_value="abc123"),
             patch("keel.cli.github.ci_conclusion", return_value=conclusion),
             patch("keel.cli.github.ci_check_names", return_value=names),
             patch("keel.cli.github.ci_workflow_names", return_value=workflows),
@@ -19893,7 +19899,9 @@ class ShipReusesTheHeadsPostedPanel(unittest.TestCase):
             **extra,
         }
 
-    def _ship(self, comments, *, pr="7", head="abc123", comments_error=None, panel=None):
+    def _ship(
+        self, comments, *, pr="7", ledger_pr=None, head="abc123", comments_error=None, panel=None
+    ):
         """Run `keel ship --live --append-ledger`; return (rc, jury gate entry, run_gate spy)."""
 
         def gh_list(args, *, cwd):
@@ -19914,6 +19922,7 @@ class ShipReusesTheHeadsPostedPanel(unittest.TestCase):
                 return_value={"head": {"sha": head, "repo": {"full_name": "acme/widget"}}},
             ),
             patch("keel.cli._covered_heads", return_value=()),
+            patch("keel.cli.git.rev_parse", return_value=head),
             patch("keel.cli.git.diff", return_value="diff --git a/src/x.py b/src/x.py\n"),
             patch("keel.jury.run_gate", return_value=convened) as run_gate,
         ):
@@ -19938,6 +19947,8 @@ class ShipReusesTheHeadsPostedPanel(unittest.TestCase):
             ]
             if pr is not None:
                 argv += ["--pr", pr]
+            if ledger_pr is not None:
+                argv += ["--pull-request", ledger_pr]
             if head is not None:
                 argv += ["--head-sha", head]
             rc, out, err = run(argv)
@@ -19995,7 +20006,7 @@ class ShipReusesTheHeadsPostedPanel(unittest.TestCase):
     def test_without_a_pull_request_head_or_readable_comments_the_panel_runs(self):
         cases = {
             "no pull request": {"pr": None},
-            "no head": {"head": None},
+            "no head": {"pr": None, "ledger_pr": "7", "head": None},
             "comments unreadable": {"comments_error": ValueError("gh api failed")},
         }
         for name, kwargs in cases.items():
@@ -20248,12 +20259,13 @@ class TestPullRequestBase(unittest.TestCase):
 
         ci = (
             patch("keel.cli.runtime.detect", return_value=_merge_capability_report()),
+            patch("keel.github.pr_head_ref_oid", return_value=git.rev_parse("HEAD", cwd=root)),
             patch("keel.github.ci_conclusion", return_value="SUCCESS"),
             patch("keel.github.ci_check_names", return_value=["iOS CI"]),
             patch("keel.github.ci_workflow_names", return_value=["iOS CI"]),
         )
         ship_pr = ["ship", path, "--root", root, "--pr", "6054"]
-        with ci[0], ci[1], ci[2], ci[3]:
+        with ci[0], ci[1], ci[2], ci[3], ci[4]:
             # Lookup failed: same answer as no pull request, and the declared
             # workflow is missing because the stack's files match its glob.
             rc, out, err = run(ship_pr)
@@ -20377,6 +20389,876 @@ class TestPullRequestBase(unittest.TestCase):
         ):
             run(["finish", path, "--root", root, "--pr", "6054", "--issue", "1"])
         self.assertEqual(bases, ["ios/auto-sync"])
+
+
+class TestPullRequestHead(unittest.TestCase):
+    """`keel ship` diffs the PR head rather than the local checkout (#1589)."""
+
+    PR_COUNT = 8
+
+    def _git(self, root: str, *args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", root, *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    def _repo(self) -> tuple[str, str, str, str, list[str]]:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = tmp.name
+        self._git(root, "init", "-b", "main")
+        self._git(root, "config", "user.email", "test@example.com")
+        self._git(root, "config", "user.name", "Test User")
+        self._git(root, "config", "commit.gpgsign", "false")
+        (Path(root) / "README.md").write_text("base\n", encoding="utf-8")
+        self._git(root, "add", "README.md")
+        self._git(root, "commit", "-m", "main")
+        main_sha = self._git(root, "rev-parse", "HEAD")
+
+        self._git(root, "checkout", "-b", "feat/pr-head")
+        core = Path(root) / "core"
+        core.mkdir()
+        expected = []
+        for i in range(self.PR_COUNT):
+            rel = f"core/f{i}.py"
+            (Path(root) / rel).write_text(f"x = {i}\n", encoding="utf-8")
+            expected.append(rel)
+        self._git(root, "add", "core")
+        self._git(root, "commit", "-m", "pr head changes")
+        pr_head = self._git(root, "rev-parse", "HEAD")
+
+        # Return the checkout to main (empty diff against main) and dirty the working tree.
+        self._git(root, "checkout", "main")
+        (Path(root) / "README.md").write_text("dirty working tree\n", encoding="utf-8")
+        config = Path(root) / "project.yaml"
+        config.write_text(
+            "extends: keel\ncore_version: '^0.1'\nbase_branch: main\n"
+            "owner: acme\nrepo: tmp\ngates: [build]\nknobs:\n  build_gate_cmd: 'true'\n"
+            "  tier3_globs: ['core/**']\n  ci_workflows:\n"
+            "    'Core CI': 'core/**'\n",
+            encoding="utf-8",
+        )
+        return root, str(config), main_sha, pr_head, expected
+
+    @staticmethod
+    def _shell_command(argv: list[str]) -> str:
+        """Quote ``argv`` for ``run_command``'s ``shell=True``.
+
+        On Windows the shell is cmd.exe, and CPython wraps the string as
+        ``cmd.exe /c "{command}"``. ``shlex.quote`` emits single quotes, which
+        cmd.exe treats as ordinary characters, so the executable name is
+        illegal ("The filename, directory name, or volume label syntax is
+        incorrect."). ``list2cmdline`` is the quoting cmd.exe accepts.
+        ``shlex.join`` stays correct for a POSIX shell.
+        """
+        if os.name == "nt":
+            return subprocess.list2cmdline(argv)
+        return shlex.join(argv)
+
+    def _probe_command(self) -> tuple[str, Path]:
+        probe_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(probe_dir.cleanup)
+        probe_out = Path(probe_dir.name) / "probe.json"
+        probe_script = Path(probe_dir.name) / "probe.py"
+        probe_script.write_text(
+            "import json, os, pathlib, subprocess\n"
+            "head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()\n"
+            "has_core = pathlib.Path('core/f0.py').is_file()\n"
+            "readme = pathlib.Path('README.md').read_text(encoding='utf-8')\n"
+            f"pathlib.Path({str(probe_out)!r}).write_text(\n"
+            "    json.dumps({'cwd': os.getcwd(), 'head': head, 'has_core': has_core, "
+            "'readme': readme, 'git_dir': os.environ.get('GIT_DIR'), "
+            "'git_work_tree': os.environ.get('GIT_WORK_TREE'), "
+            "'keep': os.environ.get('KEEL_TEST_KEEP')}),\n"
+            "    encoding='utf-8',\n"
+            ")\n"
+            "raise SystemExit(0 if has_core else 1)\n",
+            encoding="utf-8",
+        )
+        # The script stays outside the checkout. The worktree cases run the gate
+        # in a detached checkout of the already-recorded PR head, which would
+        # not contain a file added to the operator's tree afterwards.
+        command = self._shell_command([sys.executable, str(probe_script)])
+        loaded = yaml_helper.load(f"build_gate_cmd: {json.dumps(command)}\n")
+        self.assertEqual(loaded["build_gate_cmd"], command)
+        return command, probe_out
+
+    def test_shell_command_quotes_for_cmd_exe_and_survives_yaml(self):
+        """A Windows path must reach cmd.exe unchanged after project.yaml is loaded.
+
+        ``\\x64`` and ``\\Users`` are real prefixes. A YAML escape that ate
+        ``\\x`` or ``\\U`` would hand the gate a different command than the
+        helper built, and a leading single quote is the filename cmd.exe rejects.
+        """
+        argv = [
+            r"C:\hostedtoolcache\windows\Python\3.12.8\x64\python.exe",
+            r"C:\Users\runneradmin\AppData\Local\Temp\run_tests.py",
+        ]
+        with patch.object(os, "name", "nt"):
+            command = self._shell_command(argv)
+        self.assertEqual(command, subprocess.list2cmdline(argv))
+        self.assertFalse(command.startswith("'"))
+        loaded = yaml_helper.load(f"build_gate_cmd: {json.dumps(command)}\n")
+        self.assertEqual(loaded["build_gate_cmd"], command)
+        with patch.object(os, "name", "posix"):
+            self.assertEqual(self._shell_command(argv), shlex.join(argv))
+
+    def test_ship_with_pr_uses_head_ref_oid_when_head_sha_omitted(self):
+        root, path, _main_sha, pr_head, expected = self._repo()
+        with (
+            patch("keel.cli.runtime.detect", return_value=_merge_capability_report()),
+            patch("keel.github.pr_head_ref_oid", return_value=pr_head) as looked,
+            patch("keel.github.ci_conclusion", return_value="SUCCESS"),
+            patch("keel.github.ci_check_names", return_value=["Core CI"]),
+            patch("keel.github.ci_workflow_names", return_value=["Core CI"]),
+        ):
+            rc, out, err = run(["ship", path, "--root", root, "--pr", "1589", "--json"])
+        self.assertEqual(rc, 0, err + out)
+        looked.assert_called_once_with(1589, repo="acme/tmp", cwd=root)
+        res = json.loads(out)["result"]
+        self.assertEqual(res["changed_file_count"], self.PR_COUNT)
+        self.assertEqual(res["changed_files"], expected)
+        self.assertNotIn("README.md", res["changed_files"])
+        self.assertEqual(res["assessment"]["tier"], 3)
+
+    def test_ship_with_pr_over_non_gh_transport_refuses_without_head_sha(self):
+        root, path, _main_sha, pr_head, _expected = self._repo()
+        config = cli.cfg.load_config(path)
+        args = cli.argparse.Namespace(pr=1589, head_sha=None, root=root)
+        mcp = cli.argparse.Namespace(name="mcp")
+        expected_err = "could not read the PR head for #1589; pass --head-sha"
+        with patch("keel.github.pr_head_ref_oid") as looked:
+            self.assertEqual(cli._ship_target_head(args, config, mcp), (None, expected_err))
+            _, _, refusal = cli._resolve_ship_diff_refs(args, config, mcp)
+            self.assertEqual(refusal, expected_err)
+        looked.assert_not_called()
+
+        # No PR targeted: None means local HEAD with no refusal.
+        no_pr = cli.argparse.Namespace(pr=None, head_sha=None, root=root)
+        self.assertEqual(cli._ship_target_head(no_pr, config, mcp), (None, None))
+
+        # Without owner/repo, pr_head_ref_oid is called with repo=None.
+        no_owner = dataclasses.replace(config, owner="")
+        gh = cli.argparse.Namespace(name="gh")
+        with patch("keel.github.pr_head_ref_oid", return_value=pr_head) as looked:
+            self.assertEqual(cli._ship_target_head(args, no_owner, gh), (pr_head, None))
+        looked.assert_called_once_with(1589, repo=None, cwd=root)
+
+    def test_ship_refuses_when_pr_head_ref_oid_fails_or_is_blank(self):
+        root, path, _main_sha, _pr_head, _expected = self._repo()
+        expected_err = "could not read the PR head for #1589; pass --head-sha"
+        for oid in (None, "", "   "):
+            with (
+                self.subTest(oid=oid),
+                patch("keel.cli.runtime.detect", return_value=_merge_capability_report()),
+                patch("keel.github.pr_head_ref_oid", return_value=oid),
+            ):
+                rc_json, out_json, _ = run(["ship", path, "--root", root, "--pr", "1589", "--json"])
+                rc_text, out_text, err_text = run(["ship", path, "--root", root, "--pr", "1589"])
+            self.assertEqual(rc_json, 1)
+            payload = json.loads(out_json)
+            self.assertEqual(payload["error"], expected_err)
+            self.assertNotIn("result", payload)
+            self.assertEqual(rc_text, 1)
+            self.assertEqual(out_text, "")
+            self.assertIn(expected_err, err_text)
+
+    def test_resolve_ship_diff_refs_refuses_when_target_and_local_head_are_unreadable(self):
+        with tempfile.TemporaryDirectory() as empty_dir:
+            config_path = Path(empty_dir) / "project.yaml"
+            config_path.write_text(
+                "extends: keel\ncore_version: '^0.1'\nbase_branch: main\n"
+                "owner: acme\nrepo: tmp\ngates: [build]\nknobs:\n  build_gate_cmd: 'true'\n",
+                encoding="utf-8",
+            )
+            config = cli.cfg.load_config(str(config_path))
+            missing = "e" * 40
+            args = cli.argparse.Namespace(pr=1589, ledger_pr=None, head_sha=missing, root=empty_dir)
+            gh = cli.argparse.Namespace(name="gh")
+            _base, head, refusal = cli._resolve_ship_diff_refs(args, config, gh)
+            self.assertEqual(head, missing)
+            self.assertIsNotNone(refusal)
+            self.assertIn(missing, refusal)
+            self.assertIn("checkout HEAD is unreadable", refusal)
+
+            with patch("keel.cli.runtime.detect", return_value=_merge_capability_report()):
+                rc, out, _ = run(
+                    [
+                        "ship",
+                        str(config_path),
+                        "--root",
+                        empty_dir,
+                        "--pr",
+                        "1589",
+                        "--head-sha",
+                        missing,
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            payload = json.loads(out)
+            self.assertEqual(payload["error"], refusal)
+            self.assertNotIn("result", payload)
+
+    def test_ship_pins_resolved_head_ref_oid_in_ledger_and_posted_panel(self):
+        root, _path, _main_sha, pr_head, _expected = self._repo()
+        build_cmd, probe_out = self._probe_command()
+        config_path = Path(root) / "project.yaml"
+        config_path.write_text(
+            "extends: keel\ncore_version: '^0.1'\nbase_branch: main\n"
+            f"owner: acme\nrepo: tmp\ngates: [build, jury]\nknobs:\n"
+            f"  build_gate_cmd: {json.dumps(build_cmd)}\n"
+            "  tier3_globs: ['core/**']\n"
+            "policy_pack:\n  name: tmp\n  reports:\n    run_ledger: 'state/runs.jsonl'\n",
+            encoding="utf-8",
+        )
+        jury_comment = {
+            "id": 9101,
+            "html_url": "https://github.com/acme/tmp/pull/1589#issuecomment-9101",
+            "body": artifacts.render_jury_verdict(
+                head_sha=pr_head,
+                participants=("alpha (anthropic)", "beta (google)"),
+                verdict="LGTM",
+                findings_summary=[],
+            ),
+            "author_association": "OWNER",
+        }
+        with (
+            patch("keel.cli.runtime.detect", return_value=_merge_capability_report()),
+            patch("keel.github.pr_head_ref_oid", return_value=pr_head),
+            patch("keel.github.ci_conclusion", return_value="SUCCESS"),
+            patch("keel.github.ci_check_names", return_value=["CI"]),
+            patch("keel.github.ci_workflow_names", return_value=["CI"]),
+            patch("keel.cli._gh_json_list", return_value=[jury_comment]),
+            patch(
+                "keel.cli._gh_json",
+                return_value={"head": {"sha": pr_head, "repo": {"full_name": "acme/tmp"}}},
+            ),
+            patch("keel.cli._covered_heads", return_value=()),
+            patch("keel.jury.run_gate") as run_gate,
+        ):
+            rc, out, err = run(
+                [
+                    "ship",
+                    str(config_path),
+                    "--root",
+                    root,
+                    "--pr",
+                    "1589",
+                    "--live",
+                    "--json",
+                    "--append-ledger",
+                    "--run-id",
+                    "RUN-1589",
+                    "--capture-status",
+                    "not-run",
+                    "--approve-scope",
+                    "filesystem,git,github",
+                    "--operator",
+                    "tester",
+                ]
+            )
+        self.assertEqual(rc, 0, err + out)
+        run_gate.assert_not_called()
+        probe = json.loads(probe_out.read_text(encoding="utf-8"))
+        self.assertNotEqual(Path(probe["cwd"]).resolve(), Path(root).resolve())
+        self.assertEqual(probe["head"], pr_head)
+        self.assertTrue(probe["has_core"])
+        self.assertEqual(probe["readme"], "base\n")
+        self.assertFalse(Path(probe["cwd"]).exists())
+
+        data = json.loads(out)
+        record = data["result"]["run_ledger"]["record"]
+        self.assertEqual(record["git"]["head_sha"], pr_head)
+        jury_entry = next(g for g in record["gates"] if g["gate"] == "jury")
+        self.assertEqual((jury_entry["ok"], jury_entry["source"]), (True, "reused"))
+        self.assertEqual(jury_entry["reused_from"]["head_sha"], pr_head)
+
+        records = ledger.read_records(Path(root) / "state/runs.jsonl")
+        matched, matched_rec = ledger.gates_pass_for_head(records, 1589, pr_head)
+        self.assertTrue(matched)
+        self.assertEqual(matched_rec["git"]["head_sha"], pr_head)
+
+    def test_ship_from_main_runs_gates_in_pr_head_worktree_and_cleans_up(self):
+        root, _path, _main_sha, pr_head, _expected = self._repo()
+        # Keep the PR commit only in the object database (no branch ref).
+        self._git(root, "branch", "-D", "feat/pr-head")
+        build_cmd, probe_out = self._probe_command()
+        config_path = Path(root) / "project.yaml"
+        config_path.write_text(
+            "extends: keel\ncore_version: '^0.1'\nbase_branch: main\n"
+            f"owner: acme\nrepo: tmp\ngates: [build]\nknobs:\n"
+            f"  build_gate_cmd: {json.dumps(build_cmd)}\n"
+            "policy_pack:\n  name: tmp\n  reports:\n    run_ledger: 'state/runs.jsonl'\n",
+            encoding="utf-8",
+        )
+        with (
+            patch("keel.cli.runtime.detect", return_value=_merge_capability_report()),
+            patch("keel.github.pr_head_ref_oid", return_value=pr_head),
+            patch("keel.github.ci_conclusion", return_value="SUCCESS"),
+            patch("keel.github.ci_check_names", return_value=["CI"]),
+            patch("keel.github.ci_workflow_names", return_value=["CI"]),
+        ):
+            rc, out, err = run(
+                [
+                    "ship",
+                    str(config_path),
+                    "--root",
+                    root,
+                    "--pr",
+                    "1589",
+                    "--live",
+                    "--json",
+                    "--append-ledger",
+                    "--run-id",
+                    "RUN-1589-WT",
+                    "--capture-status",
+                    "not-run",
+                    "--approve-scope",
+                    "filesystem,git,github",
+                    "--operator",
+                    "tester",
+                ]
+            )
+        self.assertEqual(rc, 0, err + out)
+        probe = json.loads(probe_out.read_text(encoding="utf-8"))
+        self.assertNotEqual(Path(probe["cwd"]).resolve(), Path(root).resolve())
+        self.assertEqual(probe["head"], pr_head)
+        self.assertTrue(probe["has_core"])
+        self.assertEqual(probe["readme"], "base\n")
+        self.assertFalse(Path(probe["cwd"]).exists())
+        worktrees = [
+            line
+            for line in self._git(root, "worktree", "list", "--porcelain").splitlines()
+            if line.startswith("worktree ")
+        ]
+        self.assertEqual(len(worktrees), 1)
+        records = ledger.read_records(Path(root) / "state/runs.jsonl")
+        self.assertTrue(ledger.gates_pass_for_head(records, 1589, pr_head)[0])
+
+    def test_ship_refuses_and_writes_no_gates_pass_when_worktree_creation_fails(self):
+        root, _path, main_sha, pr_head, _expected = self._repo()
+        build_cmd, probe_out = self._probe_command()
+        config_path = Path(root) / "project.yaml"
+        config_path.write_text(
+            "extends: keel\ncore_version: '^0.1'\nbase_branch: main\n"
+            f"owner: acme\nrepo: tmp\ngates: [build]\nknobs:\n"
+            f"  build_gate_cmd: {json.dumps(build_cmd)}\n"
+            "policy_pack:\n  name: tmp\n  reports:\n    run_ledger: 'state/runs.jsonl'\n",
+            encoding="utf-8",
+        )
+        expected_msg = (
+            f"checkout is at {main_sha}, PR head is {pr_head}; run from a worktree at {pr_head}"
+        )
+        failed = CommandResult(False, 128, "fatal: cannot add worktree")
+        common = [
+            "ship",
+            str(config_path),
+            "--root",
+            root,
+            "--pr",
+            "1589",
+            "--live",
+            "--append-ledger",
+            "--run-id",
+            "RUN-1589-FAIL",
+            "--capture-status",
+            "not-run",
+            "--approve-scope",
+            "filesystem,git,github",
+            "--operator",
+            "tester",
+        ]
+        with (
+            patch("keel.cli.runtime.detect", return_value=_merge_capability_report()),
+            patch("keel.github.pr_head_ref_oid", return_value=pr_head),
+            patch("keel.git.worktree_add_detached", return_value=failed),
+        ):
+            rc_json, out_json, _ = run([*common, "--json"])
+            rc_text, out_text, err_text = run(common)
+        self.assertEqual(rc_json, 1)
+        payload = json.loads(out_json)
+        self.assertEqual(payload["error"], expected_msg)
+        self.assertNotIn("result", payload)
+        self.assertEqual(rc_text, 1)
+        self.assertEqual(out_text, "")
+        self.assertIn(expected_msg, err_text)
+        self.assertFalse(probe_out.exists())
+        self.assertFalse((Path(root) / "state/runs.jsonl").exists())
+
+        with (
+            patch("keel.git.rev_parse", return_value=None),
+            patch("keel.git.worktree_add_detached", return_value=failed),
+            cli._ship_gate_cwd(root, pr_head) as (gate_cwd, gate_env, refusal),
+        ):
+            self.assertIsNone(gate_cwd)
+            self.assertIsNone(gate_env)
+            self.assertEqual(
+                refusal,
+                f"checkout is at unknown HEAD, PR head is {pr_head}; "
+                f"run from a worktree at {pr_head}",
+            )
+
+    def test_ship_at_pr_head_runs_command_gates_in_checkout_without_worktree(self):
+        root, _path, _main_sha, pr_head, _expected = self._repo()
+        self._git(root, "checkout", "--force", "feat/pr-head")
+        build_cmd, probe_out = self._probe_command()
+        config_path = Path(root) / "project.yaml"
+        config_path.write_text(
+            "extends: keel\ncore_version: '^0.1'\nbase_branch: main\n"
+            f"owner: acme\nrepo: tmp\ngates: [build]\nknobs:\n"
+            f"  build_gate_cmd: {json.dumps(build_cmd)}\n",
+            encoding="utf-8",
+        )
+        with (
+            patch("keel.cli.runtime.detect", return_value=_merge_capability_report()),
+            patch("keel.github.pr_head_ref_oid", return_value=pr_head),
+            patch("keel.github.ci_conclusion", return_value="SUCCESS"),
+            patch("keel.github.ci_check_names", return_value=["CI"]),
+            patch("keel.github.ci_workflow_names", return_value=["CI"]),
+            patch("keel.git.worktree_add_detached") as add_wt,
+        ):
+            rc, out, err = run(["ship", str(config_path), "--root", root, "--pr", "1589", "--json"])
+        self.assertEqual(rc, 0, err + out)
+        add_wt.assert_not_called()
+        probe = json.loads(probe_out.read_text(encoding="utf-8"))
+        self.assertEqual(Path(probe["cwd"]).resolve(), Path(root).resolve())
+        self.assertEqual(probe["head"], pr_head)
+
+    def test_ship_fetches_missing_pr_head_and_base_from_origin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bare = Path(tmp) / "origin.git"
+            seed = Path(tmp) / "seed"
+            seed.mkdir()
+            self._git(tmp, "init", "--bare", str(bare))
+            self._git(str(seed), "init", "-b", "main")
+            self._git(str(seed), "config", "user.email", "test@example.com")
+            self._git(str(seed), "config", "user.name", "Test User")
+            self._git(str(seed), "config", "commit.gpgsign", "false")
+            (seed / "README.md").write_text("base\n", encoding="utf-8")
+            self._git(str(seed), "add", "README.md")
+            self._git(str(seed), "commit", "-m", "main")
+            self._git(str(seed), "checkout", "-b", "release/v1")
+            (seed / "release.txt").write_text("rel\n", encoding="utf-8")
+            self._git(str(seed), "add", "release.txt")
+            self._git(str(seed), "commit", "-m", "release base")
+            self._git(str(seed), "checkout", "-b", "feat/stacked")
+            src = seed / "src"
+            src.mkdir()
+            expected = []
+            for i in range(self.PR_COUNT):
+                rel = f"src/m{i}.py"
+                (seed / rel).write_text(f"m = {i}\n", encoding="utf-8")
+                expected.append(rel)
+            self._git(str(seed), "add", "src")
+            self._git(str(seed), "commit", "-m", "stacked pr")
+            pr_head = self._git(str(seed), "rev-parse", "HEAD")
+
+            self._git(str(seed), "remote", "add", "origin", str(bare))
+            self._git(str(seed), "push", "origin", "main")
+
+            # Clone before `release/v1` and `pr_head` exist on origin so neither is local.
+            checkout = Path(tmp) / "checkout"
+            self._git(tmp, "clone", "--single-branch", "--branch", "main", str(bare), str(checkout))
+            self._git(str(seed), "push", "origin", "release/v1")
+            self._git(str(seed), "push", "origin", "feat/stacked:refs/pull/42/head")
+            self.assertIsNone(git.rev_parse(f"{pr_head}^{{commit}}", cwd=str(checkout)))
+            config = checkout / "project.yaml"
+            config.write_text(
+                "extends: keel\ncore_version: '^0.1'\nbase_branch: main\n"
+                "owner: acme\nrepo: tmp\ngates: [build]\nknobs:\n  build_gate_cmd: 'true'\n",
+                encoding="utf-8",
+            )
+            with (
+                patch("keel.cli.runtime.detect", return_value=_merge_capability_report()),
+                patch("keel.github.pr_base_ref_name", return_value="release/v1"),
+                patch("keel.github.ci_conclusion", return_value="SUCCESS"),
+                patch("keel.github.ci_check_names", return_value=["CI"]),
+                patch("keel.github.ci_workflow_names", return_value=["CI"]),
+            ):
+                rc, out, err = run(
+                    [
+                        "ship",
+                        str(config),
+                        "--root",
+                        str(checkout),
+                        "--pr",
+                        "42",
+                        "--head-sha",
+                        pr_head,
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0, err + out)
+            res = json.loads(out)["result"]
+            self.assertEqual(res["changed_file_count"], self.PR_COUNT)
+            self.assertEqual(res["changed_files"], expected)
+
+            # Second case: head is already local, but base branch is missing locally.
+            self._git(str(checkout), "update-ref", "-d", "refs/remotes/origin/release/v1")
+            with (
+                patch("keel.cli.runtime.detect", return_value=_merge_capability_report()),
+                patch("keel.github.pr_base_ref_name", return_value="release/v1"),
+                patch("keel.github.ci_conclusion", return_value="SUCCESS"),
+                patch("keel.github.ci_check_names", return_value=["CI"]),
+                patch("keel.github.ci_workflow_names", return_value=["CI"]),
+            ):
+                rc2, out2, err2 = run(
+                    [
+                        "ship",
+                        str(config),
+                        "--root",
+                        str(checkout),
+                        "--pr",
+                        "42",
+                        "--head-sha",
+                        pr_head,
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc2, 0, err2 + out2)
+            self.assertEqual(json.loads(out2)["result"]["changed_files"], expected)
+
+    def test_ship_refuses_when_pr_head_cannot_be_fetched_in_json_and_text(self):
+        root, path, main_sha, _pr_head, _expected = self._repo()
+        missing = "e" * 40
+        expected_msg = (
+            f"checkout is at {main_sha}, PR head is {missing}; run from a worktree at {missing}"
+        )
+        with (
+            patch("keel.cli.runtime.detect", return_value=_merge_capability_report()),
+            patch("keel.github.ci_conclusion", return_value="SUCCESS"),
+            patch("keel.github.ci_check_names", return_value=["Core CI"]),
+            patch("keel.github.ci_workflow_names", return_value=["Core CI"]),
+        ):
+            rc_json, out_json, _ = run(
+                ["ship", path, "--root", root, "--pr", "1589", "--head-sha", missing, "--json"]
+            )
+            rc_text, out_text, err_text = run(
+                ["ship", path, "--root", root, "--pr", "1589", "--head-sha", missing]
+            )
+        self.assertEqual(rc_json, 1)
+        payload = json.loads(out_json)
+        self.assertEqual(payload["error"], expected_msg)
+        self.assertNotIn("result", payload)
+        self.assertEqual(rc_text, 1)
+        self.assertEqual(out_text, "")
+        self.assertIn(expected_msg, err_text)
+
+    def test_ledger_only_pull_request_uses_local_head_and_stays_fail_soft_when_absent(self):
+        root, path, _main_sha, pr_head, expected = self._repo()
+        rc_local, out_local, err_local = run(
+            [
+                "ship",
+                path,
+                "--root",
+                root,
+                "--pull-request",
+                "1589",
+                "--head-sha",
+                pr_head,
+                "--json",
+            ]
+        )
+        self.assertEqual(rc_local, 0, err_local + out_local)
+        self.assertEqual(json.loads(out_local)["result"]["changed_files"], expected)
+
+        # Post-merge capture recording with a deleted/unfetched SHA stays fail-soft.
+        rc_absent, out_absent, err_absent = run(
+            [
+                "ship",
+                path,
+                "--root",
+                root,
+                "--pull-request",
+                "1589",
+                "--head-sha",
+                "d" * 40,
+                "--json",
+            ]
+        )
+        self.assertEqual(rc_absent, 0, err_absent + out_absent)
+        self.assertEqual(json.loads(out_absent)["result"]["changed_file_count"], 0)
+
+    def _python_pr_repo(self, *, extra_gates: list[str] | None = None) -> tuple[str, str, str, str]:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = tmp.name
+        self._git(root, "init", "-b", "main")
+        self._git(root, "config", "user.email", "test@example.com")
+        self._git(root, "config", "user.name", "Test User")
+        self._git(root, "config", "commit.gpgsign", "false")
+        (Path(root) / "pkg").mkdir()
+        (Path(root) / "tests").mkdir()
+        (Path(root) / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+        (Path(root) / "tests" / "__init__.py").write_text("", encoding="utf-8")
+        (Path(root) / "pkg" / "calc.py").write_text(
+            "def sign(x):\n    return 1\n", encoding="utf-8"
+        )
+        (Path(root) / "tests" / "test_calc.py").write_text(
+            "import unittest\nfrom pkg import calc\n\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_pos(self):\n"
+            "        self.assertEqual(calc.sign(5), 1)\n",
+            encoding="utf-8",
+        )
+        # Committed on main, so the PR head and a detached gate worktree both
+        # contain it. A relative path needs no cmd.exe quoting of a temp directory.
+        (Path(root) / "run_tests.py").write_text(
+            "import unittest\n"
+            "suite = unittest.defaultTestLoader.discover('tests')\n"
+            "ok = unittest.TextTestRunner(verbosity=1).run(suite).wasSuccessful()\n"
+            "raise SystemExit(0 if ok else 1)\n",
+            encoding="utf-8",
+        )
+        self._git(root, "add", "pkg", "tests", "run_tests.py")
+        self._git(root, "commit", "-m", "main")
+        main_sha = self._git(root, "rev-parse", "HEAD")
+
+        self._git(root, "checkout", "-b", "feat/pr-head")
+        (Path(root) / "tests" / "test_calc.py").write_text(
+            "import unittest\nfrom pkg import calc\n\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_pos(self):\n"
+            "        self.assertEqual(calc.sign(5), 1)\n\n"
+            "    def test_neg(self):\n"
+            "        self.assertEqual(calc.sign(-5), -1)\n",
+            encoding="utf-8",
+        )
+        self._git(root, "add", "tests/test_calc.py")
+        self._git(root, "commit", "-m", "test: cover negative sign")
+        (Path(root) / "pkg" / "calc.py").write_text(
+            "def sign(x):\n    if x < 0:\n        return -1\n    return 1\n",
+            encoding="utf-8",
+        )
+        self._git(root, "add", "pkg/calc.py")
+        self._git(root, "commit", "-m", "feat: handle negative sign")
+        pr_head = self._git(root, "rev-parse", "HEAD")
+
+        # Return checkout to main so HEAD differs from the PR head.
+        self._git(root, "checkout", "main")
+        gate_list = ["build", *(extra_gates or [])]
+        test_cmd = self._shell_command([sys.executable, "run_tests.py"])
+        loaded = yaml_helper.load(f"build_gate_cmd: {json.dumps(test_cmd)}\n")
+        self.assertEqual(loaded["build_gate_cmd"], test_cmd)
+        config = Path(root) / "project.yaml"
+        config.write_text(
+            "extends: keel\ncore_version: '^0.1'\nbase_branch: main\n"
+            f"owner: acme\nrepo: tmp\ngates: {json.dumps(gate_list)}\nknobs:\n"
+            f"  build_gate_cmd: {json.dumps(test_cmd)}\n"
+            "policy_pack:\n  name: tmp\n  test_groups:\n    unit:\n"
+            "      command: 'unittest'\n"
+            "      paths: ['pkg/**', 'tests/**']\n"
+            "      test_paths: ['tests/**']\n",
+            encoding="utf-8",
+        )
+        return root, str(config), main_sha, pr_head
+
+    def test_ship_tdd_order_reads_pr_head_when_checkout_differs(self):
+        root, path, _main_sha, pr_head = self._python_pr_repo()
+        with (
+            patch("keel.cli.runtime.detect", return_value=_merge_capability_report()),
+            patch("keel.github.pr_head_ref_oid", return_value=pr_head),
+            patch("keel.github.ci_conclusion", return_value="SUCCESS"),
+            patch("keel.github.ci_check_names", return_value=["CI"]),
+            patch("keel.github.ci_workflow_names", return_value=["CI"]),
+            patch.object(cli.git, "commit_log", wraps=git.commit_log) as commit_log,
+        ):
+            rc, out, err = run(["ship", path, "--root", root, "--pr", "1589", "--tdd", "--json"])
+        self.assertEqual(rc, 0, err + out)
+        commit_log.assert_called_once()
+        self.assertEqual(commit_log.call_args.args[1], pr_head)
+        res = json.loads(out)["result"]
+        order = next(g for g in res["gate_outcomes"] if g["gate"] == "tdd-order")
+        self.assertTrue(order["ok"])
+        self.assertFalse(order.get("skipped", False))
+        self.assertFalse(order.get("not_run", False))
+
+    def test_ship_revert_check_reads_pr_head_when_checkout_differs(self):
+        root, path, _main_sha, pr_head = self._python_pr_repo(extra_gates=["revert-check"])
+        with (
+            patch("keel.cli.runtime.detect", return_value=_merge_capability_report()),
+            patch("keel.github.pr_head_ref_oid", return_value=pr_head),
+            patch("keel.github.ci_conclusion", return_value="SUCCESS"),
+            patch("keel.github.ci_check_names", return_value=["CI"]),
+            patch("keel.github.ci_workflow_names", return_value=["CI"]),
+            patch.object(cli.git, "revert_diff", wraps=git.revert_diff) as revert_diff,
+            patch.object(cli.git, "rev_parse", wraps=git.rev_parse) as rev_parse,
+            patch.object(
+                cli.git, "worktree_add_detached", wraps=git.worktree_add_detached
+            ) as add_wt,
+        ):
+            rc, out, err = run(["ship", path, "--root", root, "--pr", "1589", "--json"])
+        self.assertEqual(rc, 0, err + out)
+        revert_diff.assert_called_once()
+        self.assertEqual(revert_diff.call_args.args[1], pr_head)
+        self.assertTrue(any(c.args and c.args[0] == pr_head for c in rev_parse.call_args_list))
+        self.assertEqual([c.args[1] for c in add_wt.call_args_list], [pr_head, pr_head])
+        res = json.loads(out)["result"]
+        rc_gate = next(g for g in res["gate_outcomes"] if g["gate"] == "revert-check")
+        self.assertTrue(rc_gate["ok"])
+        self.assertFalse(rc_gate.get("skipped", False))
+        self.assertFalse(rc_gate.get("not_run", False))
+
+    def test_ship_learning_sink_pins_resolved_pr_head_when_head_sha_omitted(self):
+        root, _path, _main_sha, pr_head, _expected = self._repo()
+        sink_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(sink_tmp.cleanup)
+        config_path = Path(root) / "project.yaml"
+        config_path.write_text(
+            "extends: keel\ncore_version: '^0.1'\nbase_branch: main\n"
+            "owner: acme\nrepo: tmp\ngates: [build]\nknobs:\n  build_gate_cmd: 'true'\n"
+            "policy_pack:\n  name: tmp\n  reports:\n    run_ledger: 'state/runs.jsonl'\n"
+            "  capture:\n    enabled: true\n    mode: extension\n    learning:\n"
+            "      enabled: true\n      mode: create-learning\n      sink:\n"
+            f"        kind: markdown-dir\n        path: {json.dumps(sink_tmp.name)}\n",
+            encoding="utf-8",
+        )
+        with (
+            patch("keel.cli.runtime.detect", return_value=_merge_capability_report()),
+            patch("keel.github.pr_head_ref_oid", return_value=pr_head),
+            patch("keel.github.ci_conclusion", return_value="SUCCESS"),
+            patch("keel.github.ci_check_names", return_value=["CI"]),
+            patch("keel.github.ci_workflow_names", return_value=["CI"]),
+        ):
+            rc, out, err = run(
+                [
+                    "ship",
+                    str(config_path),
+                    "--root",
+                    root,
+                    "--pr",
+                    "1589",
+                    "--live",
+                    "--json",
+                    "--append-ledger",
+                    "--run-id",
+                    "RUN-1589-SINK",
+                    "--capture-status",
+                    "applied",
+                    "--approve-scope",
+                    "filesystem,git,github",
+                    "--operator",
+                    "tester",
+                ]
+            )
+        self.assertEqual(rc, 0, err + out)
+        record = json.loads(out)["result"]["run_ledger"]["record"]
+        self.assertEqual(record["git"]["head_sha"], pr_head)
+        artifact = Path(record["capture"]["artifact"])
+        self.assertTrue(artifact.is_file())
+        content = artifact.read_text(encoding="utf-8")
+        self.assertIn(f"https://github.com/acme/tmp/blob/{pr_head}/core/f0.py", content)
+
+    def test_ship_command_gates_isolate_git_env_and_forward_command_env(self):
+        root, _path, _main_sha, pr_head, _expected = self._repo()
+        build_cmd, probe_out = self._probe_command()
+        config_path = Path(root) / "project.yaml"
+        config_path.write_text(
+            "extends: keel\ncore_version: '^0.1'\nbase_branch: main\n"
+            f"owner: acme\nrepo: tmp\ngates: [build]\nknobs:\n"
+            f"  build_gate_cmd: {json.dumps(build_cmd)}\n",
+            encoding="utf-8",
+        )
+        leaked = {
+            "GIT_DIR": str(Path(root) / ".git"),
+            "GIT_WORK_TREE": root,
+            "KEEL_TEST_KEEP": "present",
+        }
+        with (
+            patch.dict(os.environ, leaked),
+            patch("keel.cli.runtime.detect", return_value=_merge_capability_report()),
+            patch("keel.github.pr_head_ref_oid", return_value=pr_head),
+            patch("keel.github.ci_conclusion", return_value="SUCCESS"),
+            patch("keel.github.ci_check_names", return_value=["CI"]),
+            patch("keel.github.ci_workflow_names", return_value=["CI"]),
+        ):
+            rc, out, err = run(["ship", str(config_path), "--root", root, "--pr", "1589", "--json"])
+        self.assertEqual(rc, 0, err + out)
+        probe = json.loads(probe_out.read_text(encoding="utf-8"))
+        self.assertNotEqual(Path(probe["cwd"]).resolve(), Path(root).resolve())
+        self.assertEqual(probe["head"], pr_head)
+        self.assertIsNone(probe["git_dir"])
+        self.assertIsNone(probe["git_work_tree"])
+        self.assertEqual(probe["keep"], "present")
+
+        custom_env = {"KEEL_FORWARDED": "yes"}
+        wt_cwd = os.path.join(root, "wt")
+        spec = gates.GateSpec("build", "command", "test", "block", run="true")
+        with patch("keel.runner.run_command", return_value=CommandResult(True, 0, "")) as run_cmd:
+            cli._gate_runner(root, "", command_cwd=wt_cwd, command_env=custom_env)(spec)
+        run_cmd.assert_called_once()
+        self.assertEqual(run_cmd.call_args.kwargs["cwd"], wt_cwd)
+        self.assertIs(run_cmd.call_args.kwargs["env"], custom_env)
+
+    def test_ship_gate_cwd_removes_temporary_worktree_when_gate_raises(self):
+        root, _path, _main_sha, pr_head, _expected = self._repo()
+        recorded_cwd: list[str] = []
+        with self.assertRaisesRegex(RuntimeError, "gate boom"):
+            with cli._ship_gate_cwd(root, pr_head) as (gate_cwd, gate_env, refusal):
+                self.assertIsNone(refusal)
+                self.assertIsNotNone(gate_cwd)
+                self.assertIsNotNone(gate_env)
+                self.assertTrue(Path(gate_cwd).is_dir())
+                recorded_cwd.append(gate_cwd)
+                raise RuntimeError("gate boom")
+        self.assertEqual(len(recorded_cwd), 1)
+        self.assertFalse(Path(recorded_cwd[0]).exists())
+        worktrees = [
+            line
+            for line in self._git(root, "worktree", "list", "--porcelain").splitlines()
+            if line.startswith("worktree ")
+        ]
+        self.assertEqual(len(worktrees), 1)
+
+    def test_ship_duplicate_capture_rerecord_command_pins_resolved_head(self):
+        root, _path, _main_sha, pr_head, _expected = self._repo()
+        config_path = Path(root) / "project.yaml"
+        config_path.write_text(
+            "extends: keel\ncore_version: '^0.1'\nbase_branch: main\n"
+            "owner: acme\nrepo: tmp\ngates: [build]\nknobs:\n  build_gate_cmd: 'true'\n"
+            "policy_pack:\n  name: tmp\n  reports:\n    run_ledger: 'state/runs.jsonl'\n",
+            encoding="utf-8",
+        )
+        common = [
+            "ship",
+            str(config_path),
+            "--root",
+            root,
+            "--pr",
+            "1589",
+            "--live",
+            "--json",
+            "--append-ledger",
+            "--capture-status",
+            "skipped",
+            "--capture-reason",
+            "no-policy",
+            "--approve-scope",
+            "filesystem,git,github",
+            "--operator",
+            "tester",
+        ]
+        with (
+            patch("keel.cli.runtime.detect", return_value=_merge_capability_report()),
+            patch("keel.github.pr_head_ref_oid", return_value=pr_head),
+            patch("keel.github.ci_conclusion", return_value="SUCCESS"),
+            patch("keel.github.ci_check_names", return_value=["CI"]),
+            patch("keel.github.ci_workflow_names", return_value=["CI"]),
+        ):
+            rc1, out1, err1 = run([*common, "--run-id", "RUN-1589-A"])
+            rc2, out2, err2 = run([*common, "--run-id", "RUN-1589-B"])
+        self.assertEqual(rc1, 0, err1 + out1)
+        self.assertEqual(rc2, 0, err2 + out2)
+        first = json.loads(out1)["result"]["run_ledger"]
+        second = json.loads(out2)["result"]["run_ledger"]
+        self.assertTrue(first["appended"])
+        self.assertFalse(second["appended"])
+        self.assertEqual(second["skipped"], "duplicate-capture-marker")
+        self.assertEqual(second["existing_run_id"], "RUN-1589-A")
+        self.assertIn(f"--head-sha {pr_head}", second["rerecord_command"])
 
 
 if __name__ == "__main__":
