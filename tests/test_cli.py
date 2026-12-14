@@ -36,6 +36,7 @@ from keel import (
     runtime,
     ship,
     stepverifier,
+    yaml_helper,
 )
 from keel import findings as fnd
 from keel.runner import CommandResult
@@ -20441,6 +20442,21 @@ class TestPullRequestHead(unittest.TestCase):
         )
         return root, str(config), main_sha, pr_head, expected
 
+    @staticmethod
+    def _shell_command(argv: list[str]) -> str:
+        """Quote ``argv`` for ``run_command``'s ``shell=True``.
+
+        On Windows the shell is cmd.exe, and CPython wraps the string as
+        ``cmd.exe /c "{command}"``. ``shlex.quote`` emits single quotes, which
+        cmd.exe treats as ordinary characters, so the executable name is
+        illegal ("The filename, directory name, or volume label syntax is
+        incorrect."). ``list2cmdline`` is the quoting cmd.exe accepts.
+        ``shlex.join`` stays correct for a POSIX shell.
+        """
+        if os.name == "nt":
+            return subprocess.list2cmdline(argv)
+        return shlex.join(argv)
+
     def _probe_command(self) -> tuple[str, Path]:
         probe_dir = tempfile.TemporaryDirectory()
         self.addCleanup(probe_dir.cleanup)
@@ -20461,7 +20477,33 @@ class TestPullRequestHead(unittest.TestCase):
             "raise SystemExit(0 if has_core else 1)\n",
             encoding="utf-8",
         )
-        return f"{shlex.quote(sys.executable)} {shlex.quote(str(probe_script))}", probe_out
+        # The script stays outside the checkout. The worktree cases run the gate
+        # in a detached checkout of the already-recorded PR head, which would
+        # not contain a file added to the operator's tree afterwards.
+        command = self._shell_command([sys.executable, str(probe_script)])
+        loaded = yaml_helper.load(f"build_gate_cmd: {json.dumps(command)}\n")
+        self.assertEqual(loaded["build_gate_cmd"], command)
+        return command, probe_out
+
+    def test_shell_command_quotes_for_cmd_exe_and_survives_yaml(self):
+        """A Windows path must reach cmd.exe unchanged after project.yaml is loaded.
+
+        ``\\x64`` and ``\\Users`` are real prefixes. A YAML escape that ate
+        ``\\x`` or ``\\U`` would hand the gate a different command than the
+        helper built, and a leading single quote is the filename cmd.exe rejects.
+        """
+        argv = [
+            r"C:\hostedtoolcache\windows\Python\3.12.8\x64\python.exe",
+            r"C:\Users\runneradmin\AppData\Local\Temp\run_tests.py",
+        ]
+        with patch.object(os, "name", "nt"):
+            command = self._shell_command(argv)
+        self.assertEqual(command, subprocess.list2cmdline(argv))
+        self.assertFalse(command.startswith("'"))
+        loaded = yaml_helper.load(f"build_gate_cmd: {json.dumps(command)}\n")
+        self.assertEqual(loaded["build_gate_cmd"], command)
+        with patch.object(os, "name", "posix"):
+            self.assertEqual(self._shell_command(argv), shlex.join(argv))
 
     def test_ship_with_pr_uses_head_ref_oid_when_head_sha_omitted(self):
         root, path, _main_sha, pr_head, expected = self._repo()
@@ -20962,7 +21004,16 @@ class TestPullRequestHead(unittest.TestCase):
             "        self.assertEqual(calc.sign(5), 1)\n",
             encoding="utf-8",
         )
-        self._git(root, "add", "pkg", "tests")
+        # Committed on main, so the PR head and a detached gate worktree both
+        # contain it. A relative path needs no cmd.exe quoting of a temp directory.
+        (Path(root) / "run_tests.py").write_text(
+            "import unittest\n"
+            "suite = unittest.defaultTestLoader.discover('tests')\n"
+            "ok = unittest.TextTestRunner(verbosity=1).run(suite).wasSuccessful()\n"
+            "raise SystemExit(0 if ok else 1)\n",
+            encoding="utf-8",
+        )
+        self._git(root, "add", "pkg", "tests", "run_tests.py")
         self._git(root, "commit", "-m", "main")
         main_sha = self._git(root, "rev-parse", "HEAD")
 
@@ -20989,7 +21040,9 @@ class TestPullRequestHead(unittest.TestCase):
         # Return checkout to main so HEAD differs from the PR head.
         self._git(root, "checkout", "main")
         gate_list = ["build", *(extra_gates or [])]
-        test_cmd = f'"{sys.executable}" -m unittest discover -s tests'
+        test_cmd = self._shell_command([sys.executable, "run_tests.py"])
+        loaded = yaml_helper.load(f"build_gate_cmd: {json.dumps(test_cmd)}\n")
+        self.assertEqual(loaded["build_gate_cmd"], test_cmd)
         config = Path(root) / "project.yaml"
         config.write_text(
             "extends: keel\ncore_version: '^0.1'\nbase_branch: main\n"

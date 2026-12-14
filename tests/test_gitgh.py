@@ -465,6 +465,23 @@ class TestRevertCheckGit(unittest.TestCase):
         self.assertNotIn("GIT_INDEX_FILE", checkout)
         self.assertEqual(seen, [full, full, full, checkout])
 
+    def test_scratch_env_keeps_cmd_exe_essentials(self):
+        """``scratch_env`` replaces the child environment, so cmd.exe's variables must stay.
+
+        It copies ``os.environ`` and drops only git's repository variables. A dict
+        built from scratch without ``SystemRoot``, ``COMSPEC``, ``PATH`` and
+        ``PATHEXT`` is what makes ``cmd.exe /c`` fail in the ship worktree (#1589).
+        The copy keeps the parent's spelling; Windows looks names up case-insensitively,
+        so the pin compares the folded names.
+        """
+        env = git.scratch_env()
+        folded = {key.upper(): value for key, value in env.items()}
+        parent = {key.upper(): value for key, value in os.environ.items()}
+        required = ("SYSTEMROOT", "COMSPEC", "PATH", "PATHEXT") if os.name == "nt" else ("PATH",)
+        for key in required:
+            self.assertIn(key, parent)
+            self.assertEqual(folded[key], parent[key])
+
     def test_the_repository_variables_are_gits_own_list(self):
         listed = git.run_argv(["git", "rev-parse", "--local-env-vars"]).stdout.split()
         self.assertTrue(listed, "git lists its repository-local variables")
