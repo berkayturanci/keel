@@ -132,6 +132,9 @@ def setUpModule():
             patch("keel.cli.run_argv", _recording_run_argv),
             patch("keel.git.run_argv", _recording_run_argv),
             patch("keel.github.run_argv", _recording_run_argv),
+            # Answered here, not by `_recording_run_argv`: a missing base keeps
+            # `base_branch`, and the offline guard below still sees no `gh` (#1585).
+            patch("keel.github.pr_base_ref_name", lambda *_a, **_kw: None),
             patch("keel.providerprobe.collect", _staffed_panel_probe),
             patch("keel.providerprobe.probe_jury_runner", lambda **_kw: STAFFED_RUNNER),
         ]

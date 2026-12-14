@@ -19,6 +19,18 @@ from keel import cli, finish, github, ledger
 from keel.runner import CommandResult
 
 
+def setUpModule():
+    """`keel finish --pr` reads the pull request's base (#1585). ``None`` keeps the
+    fixture's ``base_branch`` and stays off a live ``gh``."""
+    global _NO_REAL_PR_BASE
+    _NO_REAL_PR_BASE = mock.patch("keel.github.pr_base_ref_name", lambda *_a, **_kw: None)
+    _NO_REAL_PR_BASE.start()
+
+
+def tearDownModule():
+    _NO_REAL_PR_BASE.stop()
+
+
 def _run(argv):
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):

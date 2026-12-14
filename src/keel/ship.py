@@ -634,6 +634,20 @@ def ci_ran(ci_conclusion: str | None) -> bool | None:
     return bool(ci_conclusion.strip())
 
 
+def effective_base_branch(configured: str, pr_base: str | None) -> str:
+    """The branch a change is diffed against (#1585).
+
+    A non-empty ``pr_base`` — the pull request's ``baseRefName``, surrounding
+    whitespace removed — wins, including when it names a different branch from
+    the project's ``base_branch``. ``None`` or a blank name (no pull request, a
+    failed lookup, or ``gh`` returning nothing) keeps ``configured``.
+    """
+    name = pr_base.strip() if isinstance(pr_base, str) else ""
+    if name:
+        return name
+    return configured
+
+
 def missing_ci_workflows(
     workflow_names: Sequence[str] | None,
     ci_workflows: dict[str, str] | None,

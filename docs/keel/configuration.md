@@ -57,7 +57,10 @@ selected GitHub transport.
 
 The branch that implementation work is forked from and PRs target. Ship, wrap, regression,
 review-all-day, and CI assessment all use it when computing diffs or deciding whether a
-branch is in scope.
+branch is in scope. `ship`, `review`, `finish`, `merge`, and `run-gates` (when it is
+given a pull request) replace it for that run with the pull request's own base
+(`gh pr view --json baseRefName`) when the lookup returns a non-empty name, and keep
+this value when there is no pull request or the lookup fails or is empty (#1585).
 
 #### `platform`
 

@@ -55,6 +55,7 @@ def setUpModule():
         [
             patch("keel.providerprobe.collect", lambda *_a, **_kw: dict(_STAFFED_PANEL_REPORT)),
             patch("keel.providerprobe.probe_jury_runner", lambda **_kw: _STAFFED_RUNNER),
+            patch("keel.github.pr_base_ref_name", lambda *_a, **_kw: None),
         ]
     )
     for entry in _NO_REAL_PROVIDER_PROBE:
