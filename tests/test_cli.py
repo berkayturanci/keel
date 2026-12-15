@@ -10198,6 +10198,34 @@ class TestCoreMerge(unittest.TestCase):
         ]
 
         self.assertEqual(cli._ci_rollup_state(rollup)["state"], "fail")
+        self.assertEqual(
+            cli._ci_rollup_state(rollup)["check_completed_at"],
+            {"lint": "2026-07-10T09:17:35Z"},
+        )
+
+    def test_ci_rollup_keeps_a_completion_time_only_when_it_is_a_stamp(self):
+        ci = cli._ci_rollup_state(
+            [
+                {
+                    "name": "keel evidence (verify)",
+                    "conclusion": "FAILURE",
+                    "completedAt": "2026-12-14T10:00:00Z",
+                },
+                {"name": "blank", "conclusion": "FAILURE", "completedAt": "  "},
+                {"name": "missing", "conclusion": "FAILURE"},
+                {"name": "weird", "conclusion": "ERROR", "completedAt": 5},
+                {"name": "pending", "status": "IN_PROGRESS", "completedAt": "2026-12-14T10:00:00Z"},
+            ]
+        )
+        self.assertEqual(
+            ci["check_completed_at"],
+            {"keel evidence (verify)": "2026-12-14T10:00:00Z"},
+        )
+        self.assertEqual(cli._ci_rollup_state([])["check_completed_at"], {})
+        self.assertEqual(
+            cli._ci_rollup_state([{"name": "ok", "conclusion": "SUCCESS"}])["check_completed_at"],
+            {},
+        )
 
     def test_dedupe_rollup_keys_by_context_and_skips_non_dicts(self):
         rollup = [

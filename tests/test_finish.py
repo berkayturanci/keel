@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 import unittest.mock as mock
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from keel import cli, finish, github, ledger
@@ -41,8 +42,25 @@ def _run(argv):
     return rc, out.getvalue(), err.getvalue()
 
 
-def _ci(state, failing=(), pending=()):
-    return {"state": state, "failing_checks": list(failing), "pending_checks": list(pending)}
+def _ci(state, failing=(), pending=(), completed=None):
+    ci = {"state": state, "failing_checks": list(failing), "pending_checks": list(pending)}
+    if completed is not None:
+        ci["check_completed_at"] = dict(completed)
+    return ci
+
+
+_EVIDENCE = ("keel evidence (verify)", "keel evidence (required)")
+_BEFORE = "2026-12-14T10:00:00Z"
+_VERDICT_AT = "2026-12-14T10:02:00Z"
+_AFTER = "2026-12-14T10:05:00Z"
+
+
+def _verdict(
+    when=_VERDICT_AT,
+    body="keel.review-verdict.v1\nhead: abc\n",
+    association="OWNER",
+):
+    return {"body": body, "created_at": when, "author_association": association}
 
 
 class TestPlanSteps(unittest.TestCase):
@@ -167,6 +185,145 @@ class TestCiDecision(unittest.TestCase):
             _ci("fail", failing=["flaky", "real"]), rerun=["flaky"], settling=["flaky"]
         )
         self.assertEqual((got["action"], got["names"]), ("failed", ["real"]))
+
+
+class TestStaleEvidence(unittest.TestCase):
+    """#1591: a push-time evidence failure is not a verdict on the evidence."""
+
+    def test_the_newest_header_verdict_wins_and_prose_does_not(self):
+        comments = [
+            {
+                "body": "keel.review-verdict.v1\nhead: old\n",
+                "created_at": "2026-12-14T09:00:00Z",
+                "author_association": "OWNER",
+            },
+            {
+                "body": "keel.jury-verdict.v1\nhead: abc\n",
+                "created_at": "2026-12-14T10:02:00+00:00",
+                "author_association": "COLLABORATOR",
+            },
+            {
+                "body": "I quoted keel.review-verdict.v1 in prose\n",
+                "created_at": "2026-12-14T12:00:00Z",
+                "author_association": "OWNER",
+            },
+            {
+                "body": "keel.review-verdict.v1\n",
+                "created_at": "2026-12-14T08:00:00Z",
+                "author_association": "MEMBER",
+            },
+            "not-a-comment",
+            {
+                "body": "keel.review-verdict.v1\n",
+                "created_at": "not-a-time",
+                "author_association": "OWNER",
+            },
+            {
+                "body": "keel.review-verdict.v1\n",
+                "created_at": "2026-12-14T10:00:00",
+                "author_association": "OWNER",
+            },
+            {
+                "body": None,
+                "created_at": "2026-12-14T13:00:00Z",
+                "author_association": "OWNER",
+            },
+            {
+                "body": "keel.review-verdict.v1\n",
+                "created_at": 12,
+                "author_association": "OWNER",
+            },
+            {"created_at": "", "author_association": "OWNER"},
+        ]
+        got = finish.newest_verdict_at(comments)
+        self.assertEqual(got.isoformat(), "2026-12-14T10:02:00+00:00")
+        self.assertIsNone(finish.newest_verdict_at("nope"))
+        self.assertIsNone(finish.newest_verdict_at([]))
+
+    def test_only_a_strictly_earlier_evidence_failure_is_stale(self):
+        verdict = finish.newest_verdict_at([_verdict()])
+        ci = _ci(
+            "fail",
+            failing=["keel evidence (verify)", "keel evidence (required)", "lint"],
+            completed={
+                "keel evidence (verify)": _BEFORE,
+                "keel evidence (required)": _VERDICT_AT,
+                "lint": _BEFORE,
+            },
+        )
+        self.assertEqual(
+            finish.stale_evidence_names(ci, verdict),
+            ["keel evidence (verify)"],
+        )
+        later = _ci(
+            "fail",
+            failing=["keel evidence (verify)"],
+            completed={"keel evidence (verify)": _AFTER},
+        )
+        self.assertEqual(finish.stale_evidence_names(later, verdict), [])
+        self.assertEqual(finish.stale_evidence_names(ci, None), [])
+        self.assertEqual(finish.stale_evidence_names("nope", verdict), [])
+        self.assertEqual(
+            finish.stale_evidence_names(_ci("fail", failing=["keel evidence (verify)"]), verdict),
+            [],
+        )
+        missing_stamp = _ci(
+            "fail",
+            failing=["keel evidence (verify)"],
+            completed={"keel evidence (required)": _BEFORE},
+        )
+        self.assertEqual(finish.stale_evidence_names(missing_stamp, verdict), [])
+
+    def test_an_untrusted_verdict_comment_does_not_move_the_clock(self):
+        trusted = _verdict(association="member")
+        later_untrusted = _verdict(when="2026-12-14T18:00:00Z", association="NONE")
+        later_missing = {
+            "body": "keel.review-verdict.v1\nhead: abc\n",
+            "created_at": "2026-12-14T19:00:00Z",
+        }
+        got = finish.newest_verdict_at([later_untrusted, later_missing, trusted])
+        self.assertEqual(got, datetime.fromisoformat("2026-12-14T10:02:00+00:00"))
+
+    def test_a_naive_verdict_time_is_not_stale(self):
+        ci = _ci(
+            "fail",
+            failing=["keel evidence (verify)"],
+            completed={"keel evidence (verify)": _BEFORE},
+        )
+        naive = datetime(2026, 12, 14, 12, 0, 0)
+        self.assertEqual(finish.stale_evidence_names(ci, naive), [])
+
+    def test_a_non_utc_offset_is_compared_as_an_instant(self):
+        # 12:00+03:00 is 09:00Z. Wall-clock order would disagree with the instant.
+        got = finish.newest_verdict_at(
+            [_verdict(when="2026-12-14T12:00:00+03:00", association="OWNER")]
+        )
+        self.assertEqual(got, datetime(2026, 12, 14, 9, 0, tzinfo=UTC))
+        self.assertEqual(got.hour, 9)
+        self.assertEqual(got.utcoffset(), timedelta(0))
+        early = _ci(
+            "fail",
+            failing=["keel evidence (verify)"],
+            completed={"keel evidence (verify)": "2026-12-14T08:30:00Z"},
+        )
+        late = _ci(
+            "fail",
+            failing=["keel evidence (verify)"],
+            completed={"keel evidence (verify)": "2026-12-14T10:00:00Z"},
+        )
+        self.assertEqual(finish.stale_evidence_names(early, got), ["keel evidence (verify)"])
+        self.assertEqual(finish.stale_evidence_names(late, got), [])
+
+    def test_the_re_request_reason_links_the_run_once(self):
+        text = finish.evidence_rerequest_reason("2 checks failing: a, b", ["9", "9"], "acme/tmp")
+        self.assertEqual(
+            text,
+            "2 checks failing: a, b; re-requested once; still failing: "
+            "https://github.com/acme/tmp/actions/runs/9",
+        )
+        bare = finish.evidence_rerequest_reason("1 check failing: a", ["9"], None)
+        self.assertIn("run 9", bare)
+        self.assertNotIn("https://", bare)
 
 
 class TestArgvBuilders(unittest.TestCase):
@@ -834,6 +991,376 @@ class TestFinishCiWait(FinishCase):
         with mock.patch("keel.cli._finish_sleep"):
             _, doc, _ = self.finish("--ci-timeout", "60", "--ci-interval", "30")
         self.assertEqual(set(doc["steps"][0]), keys)
+
+    def _evidence_finish(self, *extra, comments, **ci_kw):
+        self.config = self._write("owner: acme\n")
+        with mock.patch("keel.cli._gh_json_list", return_value=comments) as fetched:
+            rc, doc, err = self.finish(*extra, **ci_kw)
+        return rc, doc, err, fetched
+
+    def test_a_pre_verdict_evidence_failure_is_re_requested_once_then_passes(self):
+        """#1591: verdicts posted after the evidence run must not stop finish."""
+        fail = _ci("fail", failing=_EVIDENCE, completed=dict.fromkeys(_EVIDENCE, _BEFORE))
+        self.snapshots = [fail, _ci("pass")]
+        rc, doc, _, fetched = self._evidence_finish(
+            "--reviews",
+            "r.json",
+            "--ci-interval",
+            "5",
+            comments=[_verdict()],
+        )
+        self.assertEqual(rc, 0, doc)
+        self.assertEqual([a[0][0] for a in self.invocations], ["review", "ship", "merge"])
+        self.runs.assert_called_once_with(7, list(_EVIDENCE), cwd=self.dir)
+        self.rerun.assert_called_once_with("1", cwd=self.dir)
+        ci = next(step for step in doc["steps"] if step["name"] == "ci")
+        self.assertEqual(ci["reran"], list(_EVIDENCE))
+        self.assertEqual(fetched.call_count, 1)
+
+    def test_an_evidence_failure_after_the_verdict_still_fails_finish(self):
+        fail = _ci("fail", failing=_EVIDENCE, completed=dict.fromkeys(_EVIDENCE, _AFTER))
+        self.snapshots = [fail]
+        rc, doc, _, _ = self._evidence_finish("--reviews", "r.json", comments=[_verdict()])
+        self.assertEqual((rc, doc["stopped_at"]), (1, "ci"))
+        self.rerun.assert_not_called()
+        self.assertNotIn("re-requested", doc["reason"])
+        self.assertEqual([a[0][0] for a in self.invocations], ["review"])
+
+    def test_a_pre_verdict_evidence_failure_is_re_requested_at_most_once(self):
+        fail = _ci("fail", failing=_EVIDENCE, completed=dict.fromkeys(_EVIDENCE, _BEFORE))
+        self.snapshots = [fail]
+        rc, doc, _, fetched = self._evidence_finish(
+            "--reviews",
+            "r.json",
+            "--ci-interval",
+            "5",
+            "--ci-settle",
+            "12",
+            comments=[_verdict()],
+        )
+        self.assertEqual((rc, doc["stopped_at"]), (1, "ci"))
+        self.rerun.assert_called_once_with("1", cwd=self.dir)
+        self.assertEqual(fetched.call_count, 1)
+        self.assertIn(
+            "https://github.com/acme/tmp/actions/runs/1",
+            doc["reason"],
+        )
+        self.assertIn("re-requested once", doc["reason"])
+
+    def test_a_published_evidence_check_without_a_run_link_follows_the_verify_job(self):
+        def runs(_pr, names, cwd):
+            if list(names) == list(_EVIDENCE):
+                return {}, "no failed GitHub Actions run found for check 'keel evidence (required)'"
+            if list(names) == [finish.EVIDENCE_VERIFY_CHECK]:
+                return {finish.EVIDENCE_VERIFY_CHECK: "9"}, None
+            return {}, f"unexpected {names}"
+
+        self.runs.side_effect = runs
+        fail = _ci("fail", failing=_EVIDENCE, completed=dict.fromkeys(_EVIDENCE, _BEFORE))
+        self.snapshots = [fail, _ci("pass")]
+        rc, doc, _, _ = self._evidence_finish(
+            "--reviews", "r.json", "--ci-interval", "5", comments=[_verdict()]
+        )
+        self.assertEqual(rc, 0, doc)
+        self.rerun.assert_called_once_with("9", cwd=self.dir)
+        self.assertEqual(self.runs.call_count, 2)
+
+    def test_evidence_re_request_fails_when_the_verify_job_has_no_run(self):
+        self.runs.side_effect = lambda pr, names, cwd: ({}, "no run")
+        fail = _ci("fail", failing=_EVIDENCE, completed=dict.fromkeys(_EVIDENCE, _BEFORE))
+        self.snapshots = [fail]
+        rc, doc, _, _ = self._evidence_finish("--reviews", "r.json", comments=[_verdict()])
+        self.assertEqual((rc, doc["stopped_at"]), (1, "ci"))
+        self.rerun.assert_not_called()
+        self.assertEqual(self.runs.call_count, 2)
+        self.assertIn("no run", doc["reason"])
+
+    def test_a_mixed_rerun_is_not_retried_as_evidence_only(self):
+        self.runs.side_effect = lambda pr, names, cwd: ({}, "no run")
+        fail = _ci(
+            "fail",
+            failing=["lint", finish.EVIDENCE_VERIFY_CHECK],
+            completed={finish.EVIDENCE_VERIFY_CHECK: _BEFORE},
+        )
+        self.snapshots = [fail]
+        rc, doc, _, _ = self._evidence_finish(
+            "--reviews", "r.json", "--rerun-flaky", "lint", comments=[_verdict()]
+        )
+        self.assertEqual(rc, 1)
+        self.rerun.assert_not_called()
+        self.assertEqual(self.runs.call_count, 1)
+        self.assertEqual(self.runs.call_args.args[1], ["lint", finish.EVIDENCE_VERIFY_CHECK])
+        self.assertIn("no run", doc["reason"])
+
+    def test_unreadable_verdicts_do_not_make_an_evidence_failure_stale(self):
+        self.config = self._write("owner: acme\n")
+        self.snapshots = [
+            _ci("fail", failing=_EVIDENCE, completed=dict.fromkeys(_EVIDENCE, _BEFORE))
+        ]
+        with mock.patch("keel.cli._gh_json_list", side_effect=ValueError("gh api failed")):
+            rc, doc, _ = self.finish("--reviews", "r.json")
+        self.assertEqual((rc, doc["stopped_at"]), (1, "ci"))
+        self.rerun.assert_not_called()
+
+    def test_an_evidence_failure_without_a_completion_time_is_not_stale(self):
+        self.snapshots = [_ci("fail", failing=[finish.EVIDENCE_VERIFY_CHECK])]
+        rc, doc, _, _ = self._evidence_finish("--reviews", "r.json", comments=[_verdict()])
+        self.assertEqual((rc, doc["stopped_at"]), (1, "ci"))
+        self.rerun.assert_not_called()
+
+    def test_a_failed_evidence_rerun_names_the_run_when_the_repo_is_unknown(self):
+        self.snapshots = [_ci("fail", failing=[finish.EVIDENCE_VERIFY_CHECK])]
+        rc, doc, _ = self.finish(
+            "--rerun-flaky",
+            finish.EVIDENCE_VERIFY_CHECK,
+            "--ci-interval",
+            "5",
+            "--ci-settle",
+            "12",
+        )
+        self.assertEqual(rc, 1)
+        self.rerun.assert_called_once()
+        self.assertIn("re-requested once", doc["reason"])
+        self.assertIn("run 1", doc["reason"])
+        self.assertNotIn("https://", doc["reason"])
+
+    def test_required_keeps_waiting_past_settle_while_verify_is_pending(self):
+        """#1591: a queued or in-progress verify rerun is not a failure of required."""
+        stale = _ci("fail", failing=list(_EVIDENCE), completed=dict.fromkeys(_EVIDENCE, _BEFORE))
+        mid = _ci(
+            "fail",
+            failing=[finish.EVIDENCE_REQUIRED_CHECK],
+            pending=[finish.EVIDENCE_VERIFY_CHECK],
+            completed={finish.EVIDENCE_REQUIRED_CHECK: _BEFORE},
+        )
+        self.snapshots = [stale, mid, _ci("pass")]
+        rc, doc, _, _ = self._evidence_finish(
+            "--reviews",
+            "r.json",
+            "--ci-interval",
+            "5",
+            "--ci-settle",
+            "0",
+            "--ci-timeout",
+            "60",
+            comments=[_verdict()],
+        )
+        self.assertEqual(rc, 0, doc)
+        self.rerun.assert_called_once_with("1", cwd=self.dir)
+        ci = next(step for step in doc["steps"] if step["name"] == "ci")
+        self.assertEqual(ci["polls"], 3)
+        self.assertEqual(ci["status"], "pass")
+
+    def test_a_pending_verify_past_settle_times_out_and_does_not_pass(self):
+        stale = _ci("fail", failing=list(_EVIDENCE), completed=dict.fromkeys(_EVIDENCE, _BEFORE))
+        mid = _ci(
+            "fail",
+            failing=[finish.EVIDENCE_REQUIRED_CHECK],
+            pending=[finish.EVIDENCE_VERIFY_CHECK],
+            completed={finish.EVIDENCE_REQUIRED_CHECK: _BEFORE},
+        )
+        self.snapshots = [stale, mid]
+        rc, doc, _, _ = self._evidence_finish(
+            "--reviews",
+            "r.json",
+            "--ci-interval",
+            "5",
+            "--ci-settle",
+            "0",
+            "--ci-timeout",
+            "20",
+            comments=[_verdict()],
+        )
+        self.assertEqual((rc, doc["status"], doc["stopped_at"]), (1, "timeout", "ci"))
+        self.assertIn("timed out", doc["reason"])
+        self.assertNotEqual(doc["status"], "pass")
+        self.rerun.assert_called_once()
+        ci = next(step for step in doc["steps"] if step["name"] == "ci")
+        self.assertGreater(ci["polls"], 2)
+
+    def test_one_evidence_re_request_covers_a_check_that_shows_up_later(self):
+        """#1591: one evidence re-request per finish run, not one per check name."""
+        verify = _ci(
+            "fail",
+            failing=[finish.EVIDENCE_VERIFY_CHECK],
+            completed={finish.EVIDENCE_VERIFY_CHECK: _BEFORE},
+        )
+        both = _ci(
+            "fail",
+            failing=list(_EVIDENCE),
+            completed=dict.fromkeys(_EVIDENCE, _BEFORE),
+        )
+        self.snapshots = [verify, both]
+        rc, doc, _, _ = self._evidence_finish(
+            "--reviews",
+            "r.json",
+            "--ci-interval",
+            "5",
+            "--ci-settle",
+            "100",
+            "--ci-timeout",
+            "15",
+            comments=[_verdict()],
+        )
+        self.assertEqual(self.rerun.call_count, 1)
+        self.assertEqual((rc, doc["status"]), (1, "fail"))
+
+    def test_a_cleared_verify_does_not_earn_a_re_request_of_required(self):
+        verify = _ci(
+            "fail",
+            failing=[finish.EVIDENCE_VERIFY_CHECK],
+            completed={finish.EVIDENCE_VERIFY_CHECK: _BEFORE},
+        )
+        required = _ci(
+            "fail",
+            failing=[finish.EVIDENCE_REQUIRED_CHECK],
+            completed={finish.EVIDENCE_REQUIRED_CHECK: _BEFORE},
+        )
+        self.snapshots = [verify, required]
+        rc, doc, _, _ = self._evidence_finish(
+            "--reviews",
+            "r.json",
+            "--ci-interval",
+            "5",
+            "--ci-settle",
+            "0",
+            comments=[_verdict()],
+        )
+        self.assertEqual(self.rerun.call_count, 1)
+        self.assertEqual((rc, doc["status"]), (1, "fail"))
+        self.assertEqual(self.runs.call_count, 1)
+
+    def test_a_mixed_flaky_and_evidence_rerun_uses_the_verify_run(self):
+        def runs(_pr, names, cwd):
+            names = list(names)
+            if finish.EVIDENCE_REQUIRED_CHECK in names:
+                return {}, (
+                    "no failed GitHub Actions run found for check 'keel evidence (required)'"
+                )
+            return {
+                name: "9" if name in finish.EVIDENCE_CHECK_NAMES else "4" for name in names
+            }, None
+
+        self.runs.side_effect = runs
+        fail = _ci(
+            "fail",
+            failing=["lint", *list(_EVIDENCE)],
+            completed=dict.fromkeys(_EVIDENCE, _BEFORE),
+        )
+        self.snapshots = [fail, _ci("pass")]
+        rc, doc, _, _ = self._evidence_finish(
+            "--reviews",
+            "r.json",
+            "--rerun-flaky",
+            "lint",
+            "--ci-interval",
+            "5",
+            comments=[_verdict()],
+        )
+        self.assertEqual(rc, 0, doc)
+        self.assertEqual(
+            [list(c.args[1]) for c in self.runs.call_args_list],
+            [
+                ["lint", finish.EVIDENCE_VERIFY_CHECK, finish.EVIDENCE_REQUIRED_CHECK],
+                ["lint", finish.EVIDENCE_VERIFY_CHECK],
+            ],
+        )
+        self.assertEqual([c.args[0] for c in self.rerun.call_args_list], ["4", "9"])
+
+    def test_a_verify_only_re_request_queries_checks_once(self):
+        self.runs.side_effect = lambda pr, names, cwd: ({}, "no run")
+        fail = _ci(
+            "fail",
+            failing=[finish.EVIDENCE_VERIFY_CHECK],
+            completed={finish.EVIDENCE_VERIFY_CHECK: _BEFORE},
+        )
+        self.snapshots = [fail]
+        rc, doc, _, _ = self._evidence_finish("--reviews", "r.json", comments=[_verdict()])
+        self.assertEqual((rc, doc["stopped_at"]), (1, "ci"))
+        self.assertEqual(self.runs.call_count, 1)
+        self.assertEqual(list(self.runs.call_args.args[1]), [finish.EVIDENCE_VERIFY_CHECK])
+        self.rerun.assert_not_called()
+        self.assertIn("no run", doc["reason"])
+
+    def test_only_required_without_an_actions_link_stops(self):
+        """A green verify job beside a red published check stops; it does not pass."""
+        self.runs.side_effect = lambda pr, names, cwd: (
+            {},
+            "no failed GitHub Actions run found for check 'keel evidence (required)'",
+        )
+        fail = _ci(
+            "fail",
+            failing=[finish.EVIDENCE_REQUIRED_CHECK],
+            completed={finish.EVIDENCE_REQUIRED_CHECK: _BEFORE},
+        )
+        self.snapshots = [fail]
+        rc, doc, _, _ = self._evidence_finish("--reviews", "r.json", comments=[_verdict()])
+        self.assertEqual((rc, doc["status"], doc["stopped_at"]), (1, "fail", "ci"))
+        self.assertNotEqual(doc["status"], "pass")
+        self.rerun.assert_not_called()
+        self.assertEqual(self.runs.call_count, 1)
+        self.assertEqual(list(self.runs.call_args.args[1]), [finish.EVIDENCE_REQUIRED_CHECK])
+        self.assertIn("no failed", doc["reason"])
+
+    def test_the_failure_reason_names_the_evidence_run_only_while_evidence_is_failing(self):
+        first = _ci(
+            "fail",
+            failing=["lint", *list(_EVIDENCE)],
+            completed=dict.fromkeys(_EVIDENCE, _BEFORE),
+        )
+        later = _ci("fail", failing=["lint"])
+        self.snapshots = [first, later]
+        rc, doc, _, _ = self._evidence_finish(
+            "--reviews",
+            "r.json",
+            "--rerun-flaky",
+            "lint",
+            "--ci-interval",
+            "5",
+            "--ci-settle",
+            "0",
+            comments=[_verdict()],
+        )
+        self.assertEqual((rc, doc["status"]), (1, "fail"))
+        self.rerun.assert_called()
+        self.assertIn("lint", doc["reason"])
+        self.assertNotIn("re-requested", doc["reason"])
+        self.assertNotIn("actions/runs", doc["reason"])
+
+    def test_an_untrusted_comment_does_not_re_request_a_real_failure(self):
+        fail = _ci("fail", failing=list(_EVIDENCE), completed=dict.fromkeys(_EVIDENCE, _AFTER))
+        self.snapshots = [fail]
+        rc, doc, _, _ = self._evidence_finish(
+            "--reviews",
+            "r.json",
+            comments=[
+                _verdict(),
+                _verdict(when="2026-12-14T18:00:00Z", association="NONE"),
+            ],
+        )
+        self.assertEqual((rc, doc["stopped_at"]), (1, "ci"))
+        self.rerun.assert_not_called()
+        self.assertNotIn("re-requested", doc["reason"])
+
+    def test_verdicts_are_loaded_once_while_a_stale_rerun_waits(self):
+        waiting = _ci(
+            "fail",
+            failing=list(_EVIDENCE),
+            pending=["slow"],
+            completed=dict.fromkeys(_EVIDENCE, _BEFORE),
+        )
+        ready = _ci(
+            "fail",
+            failing=list(_EVIDENCE),
+            completed=dict.fromkeys(_EVIDENCE, _BEFORE),
+        )
+        self.snapshots = [waiting, waiting, ready, _ci("pass")]
+        rc, doc, _, fetched = self._evidence_finish(
+            "--reviews", "r.json", "--ci-interval", "5", comments=[_verdict()]
+        )
+        self.assertEqual(rc, 0, doc)
+        self.assertEqual(fetched.call_count, 1)
+        self.rerun.assert_called_once_with("1", cwd=self.dir)
 
     def test_one_unreadable_snapshot_is_retried(self):
         self.snapshots = [cli._SnapshotFailed("gh-graphql", "boom"), _ci("pass")]

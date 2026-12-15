@@ -230,8 +230,15 @@ The check is fail-closed. While required evidence is missing it stays **incomple
 yellow dot), which blocks a merge without painting a fresh PR red; a `neutral` conclusion
 would *not* block, since branch protection accepts `successful`, `skipped` and `neutral`
 alike. It completes to green or red once the evidence resolves. Posting a reviewer or jury
-verdict re-runs the workflow on its own, so the check updates in place rather than needing a
-manual rerun.
+verdict is an `issue_comment`, and this workflow listens for that event so the check
+can update without a new commit. That trigger is safe: the job runs from the default
+branch and does not check out the pull request head. It is not what `keel finish`
+waits on. Finish re-requests a failed `keel evidence (verify)` or
+`keel evidence (required)` check that completed before the newest verdict comment,
+once, because the comment-triggered run is not on the head yet when the CI step
+reads the red check — and sometimes that run never starts. A failure that completed
+after the verdict is left as a failure. See the `keel finish` section of
+[cli.md](cli.md).
 
 If an operator intentionally defers evidence, record that deferral in the PR/issue
 conversation and rerun the command with the matching `--deferral <id|kind|all>` flag in the

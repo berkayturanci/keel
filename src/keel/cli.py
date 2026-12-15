@@ -23,6 +23,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Collection, Iterator
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -6650,6 +6651,7 @@ def _ci_rollup_state(rollup: list[object]) -> dict[str, object]:
     first_failure = ""
     failing: list[str] = []
     pending_checks: list[str] = []
+    completed_at: dict[str, str] = {}
     for item in _dedupe_rollup(rollup):
         saw_check = True
         conclusion, pending = _rollup_verdict(item)
@@ -6657,9 +6659,16 @@ def _ci_rollup_state(rollup: list[object]) -> dict[str, object]:
         if conclusion in failures:
             first_failure = first_failure or conclusion
             failing.append(name)
+            stamp = item.get("completedAt")
+            if isinstance(stamp, str) and stamp.strip():
+                completed_at[name] = stamp
         elif pending:
             pending_checks.append(name)
-    names: dict[str, object] = {"failing_checks": failing, "pending_checks": pending_checks}
+    names: dict[str, object] = {
+        "failing_checks": failing,
+        "pending_checks": pending_checks,
+        "check_completed_at": completed_at,
+    }
     if failing:
         return {"state": "fail", "reason": first_failure, **names}
     if pending_checks:
@@ -9904,6 +9913,24 @@ def _finish_invoke(argv: list[str], *, capture: bool) -> dict[str, object]:
     return detail
 
 
+def _finish_newest_verdict_at(
+    args: argparse.Namespace, config: cfg.ProjectConfig
+) -> datetime | None:
+    """The newest verdict comment's ``created_at``, or ``None`` when it cannot be read.
+
+    Unreadable verdicts are not stale: a real evidence failure must not be rerun
+    because the comment list failed to load.
+    """
+    try:
+        comments = _gh_json_list(
+            ["repos", _owner_repo(config), "issues", str(args.pr), "comments"],
+            cwd=args.root,
+        )
+    except ValueError:
+        return None
+    return finish.newest_verdict_at(comments)
+
+
 def _finish_ci_summary(ci: object, base: str, pr: int) -> str:
     """One line for a CI snapshot, in the words ``keel merge`` uses for pending and failing."""
     state = ci.get("state") if isinstance(ci, dict) else None
@@ -9947,6 +9974,9 @@ def _finish_wait_ci(args: argparse.Namespace, config: cfg.ProjectConfig) -> dict
     start = _finish_clock()
     reran: list[str] = []
     rerun_at: dict[str, float] = {}
+    evidence_run_ids: list[str] = []
+    verdict_at: datetime | None = None
+    verdict_loaded = False
     unreadable = 0
     last_ci: object = None
     elapsed = 0.0
@@ -9972,11 +10002,26 @@ def _finish_wait_ci(args: argparse.Namespace, config: cfg.ProjectConfig) -> dict
         unreadable = 0
         last_ci = snapshot["ci"]
         settling = [n for n, at in rerun_at.items() if elapsed - at < args.ci_settle]
+        # The published check stays red until the verify job finishes and PATCHes it.
+        # While that re-requested job is still queued or running, required is waited
+        # out past --ci-settle. The timeout and the poll cap still bound the wait.
+        pending = finish._names(last_ci.get("pending_checks"))
+        if evidence_run_ids and finish.EVIDENCE_VERIFY_CHECK in pending:
+            settling.append(finish.EVIDENCE_REQUIRED_CHECK)
+        rerun = list(args.rerun_flaky)
+        failing = finish._names(last_ci.get("failing_checks"))
+        # One evidence re-request per finish run, not one per check name. A check
+        # that shows up on a later poll does not earn a second `gh run rerun`.
+        if finish.EVIDENCE_CHECK_NAMES.intersection(failing) and not evidence_run_ids:
+            if not verdict_loaded:
+                verdict_loaded = True
+                verdict_at = _finish_newest_verdict_at(args, config)
+            rerun = [*rerun, *finish.stale_evidence_names(last_ci, verdict_at)]
         decision = finish.ci_decision(
             last_ci,
             elapsed=elapsed,
             timeout=args.ci_timeout,
-            rerun=args.rerun_flaky,
+            rerun=rerun,
             reran=reran,
             settling=settling,
             settle=args.ci_settle,
@@ -10000,13 +10045,34 @@ def _finish_wait_ci(args: argparse.Namespace, config: cfg.ProjectConfig) -> dict
                 args.branch = snapshot.get("branch") or git.current_branch(cwd=args.root)
             return _finish_ci_result("pass", "CI is green", **ctx)
         if action == finish.ACTION_FAILED:
-            return _finish_ci_result("fail", summary, **ctx)
+            reason = summary
+            evidence_still = finish.EVIDENCE_CHECK_NAMES.intersection(decision["names"])
+            if evidence_run_ids and evidence_still:
+                try:
+                    repo = _owner_repo(config)
+                except ValueError:
+                    repo = None
+                reason = finish.evidence_rerequest_reason(summary, evidence_run_ids, repo)
+            return _finish_ci_result("fail", reason, **ctx)
         if action == finish.ACTION_TIMEOUT:
             return _finish_ci_result(
                 "timeout", f"timed out after {args.ci_timeout}s waiting for CI: {summary}", **ctx
             )
         if action == finish.ACTION_RERUN:
-            runs, why = github.failed_check_runs(args.pr, decision["names"], cwd=args.root)
+            requested = [str(name) for name in decision["names"]]
+            runs, why = github.failed_check_runs(args.pr, requested, cwd=args.root)
+            if (
+                why is not None
+                and finish.EVIDENCE_VERIFY_CHECK in requested
+                and finish.EVIDENCE_REQUIRED_CHECK in requested
+            ):
+                # The published check-run has no Actions link of its own. Ask again
+                # without it — other checks in the request keep their own runs —
+                # and attach required to the verify job, which republishes it.
+                linked = [n for n in requested if n != finish.EVIDENCE_REQUIRED_CHECK]
+                runs, why = github.failed_check_runs(args.pr, linked, cwd=args.root)
+                if why is None:
+                    runs[finish.EVIDENCE_REQUIRED_CHECK] = runs[finish.EVIDENCE_VERIFY_CHECK]
             if why is not None:
                 return _finish_ci_result("fail", why, **ctx)
             # One rerun per Actions run: several failed checks can be jobs of one run, and
@@ -10019,6 +10085,8 @@ def _finish_wait_ci(args: argparse.Namespace, config: cfg.ProjectConfig) -> dict
                 if not ok:
                     return _finish_ci_result("fail", why, **ctx)
                 reran.extend(names)
+                if any(name in finish.EVIDENCE_CHECK_NAMES for name in names):
+                    evidence_run_ids.append(run_id)
                 rerun_at.update(dict.fromkeys(names, elapsed))
         _finish_sleep(finish.next_sleep(args.ci_interval, args.ci_timeout, elapsed))
     return _finish_ci_result(

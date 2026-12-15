@@ -18,8 +18,9 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 
-from . import consent
+from . import consent, evidence
 
 SCHEMA_VERSION = "keel.finish.v1"
 
@@ -34,6 +35,14 @@ ACTION_WAIT = "wait"
 ACTION_RERUN = "rerun"
 ACTION_FAILED = "failed"
 ACTION_TIMEOUT = "timeout"
+
+#: The job check and the check-run it publishes. A failure of either that completed
+#: before the newest verdict comment is the push-time run, not a verdict on the
+#: evidence (#1591). They share one Actions run: the job rewrites the check-run.
+EVIDENCE_VERIFY_CHECK = "keel evidence (verify)"
+EVIDENCE_REQUIRED_CHECK = "keel evidence (required)"
+EVIDENCE_CHECK_NAMES = frozenset({EVIDENCE_VERIFY_CHECK, EVIDENCE_REQUIRED_CHECK})
+_VERDICT_MARKERS = frozenset({evidence.REVIEW_VERDICT_MARKER, evidence.JURY_VERDICT_MARKER})
 
 #: Consecutive unreadable CI snapshots tolerated before the wait gives up. One dropped
 #: request during a thirty-minute wait must not end it; a host that cannot be read at all
@@ -90,6 +99,92 @@ def read_failures_exhausted(consecutive: int) -> bool:
 
 def _names(value: object) -> list[str]:
     return [str(n) for n in value] if isinstance(value, list) else []
+
+
+def _comparable_time(value: object) -> datetime | None:
+    """A timezone-aware GitHub timestamp, or ``None`` when it cannot be ordered.
+
+    Naive timestamps are refused: they are not comparable with the UTC stamps the
+    API returns, and treating one as earlier would reclassify a real failure.
+    """
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(UTC)
+
+
+def newest_verdict_at(comments: object) -> datetime | None:
+    """``created_at`` of the latest trusted review or jury verdict comment, or ``None``.
+
+    The header marker is what makes a comment a verdict; a mention further down is
+    prose. ``created_at`` does not move when the comment is edited, which is the
+    same clock the evidence gate uses for "this comment's time". Trust is the same
+    rule as :func:`keel.evidence._is_trusted_source`: an untrusted comment, or one
+    that omits ``author_association``, cannot move the clock.
+    """
+    if not isinstance(comments, list):
+        return None
+    latest: datetime | None = None
+    for item in comments:
+        if not isinstance(item, dict):
+            continue
+        if not evidence._is_trusted_source(item):
+            continue
+        when = _comparable_time(item.get("created_at"))
+        body = item.get("body")
+        if when is None or not isinstance(body, str):
+            continue
+        if evidence.marker_in_header(body) not in _VERDICT_MARKERS:
+            continue
+        if latest is None or when > latest:
+            latest = when
+    return latest
+
+
+def stale_evidence_names(ci: object, verdict_at: datetime | None) -> list[str]:
+    """Evidence checks whose latest failure completed strictly before ``verdict_at``.
+
+    Missing, unparsable, naive, or equal-or-later completion is not stale. A naive
+    ``verdict_at`` is not comparable with the UTC stamps the API returns, so it is
+    not stale either. A real failure — one that ran after the verdicts — must not
+    be handed to the rerun allowlist.
+    """
+    if (
+        not isinstance(verdict_at, datetime)
+        or verdict_at.tzinfo is None
+        or not isinstance(ci, dict)
+    ):
+        return []
+    completed_at = ci.get("check_completed_at")
+    if not isinstance(completed_at, Mapping):
+        return []
+    stale: list[str] = []
+    for name in _names(ci.get("failing_checks")):
+        if name not in EVIDENCE_CHECK_NAMES:
+            continue
+        done = _comparable_time(completed_at.get(name))
+        if done is not None and done < verdict_at:
+            stale.append(name)
+    return stale
+
+
+def evidence_rerequest_reason(summary: str, run_ids: Sequence[str], repo: str | None) -> str:
+    """``summary`` plus the one re-request, with a link when the repo is known."""
+    links: list[str] = []
+    for run_id in dict.fromkeys(run_ids):
+        if repo:
+            links.append(f"https://github.com/{repo}/actions/runs/{run_id}")
+        else:
+            links.append(f"run {run_id}")
+    return f"{summary}; re-requested once; still failing: {', '.join(links)}"
 
 
 def ci_decision(
